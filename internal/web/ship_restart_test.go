@@ -134,7 +134,8 @@ func TestShipDetailIncludesChildRestartAction(t *testing.T) {
 		`id="ship_restart_btn"`,
 		`onclick="shipRestart()"`,
 		`async function shipRestart()`,
-		`'/api/ship/'+encodeURIComponent(shipCurrent)+'/restart'`,
+		`const shipID = shipCurrent;`,
+		`'/api/ship/'+encodeURIComponent(shipID)+'/restart'`,
 		`ship.restartconfirm`,
 		`ship.restarting`,
 	} {
