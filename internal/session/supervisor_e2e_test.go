@@ -53,6 +53,17 @@ func TestFakeOpenCodeProcessHelper(t *testing.T) {
 		return
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
+	// Publish readiness only after the descendant PID record is durable.
+	// Tests use the readiness event as the synchronization point before
+	// inspecting the complete fake OpenCode process tree.
+	descendant := exec.Command("sleep", "60")
+	if err := descendant.Start(); err != nil {
+		t.Fatalf("start fake OpenCode descendant: %v", err)
+	}
+	descendantPath := filepath.Join(root, fmt.Sprintf("descendant-%d.pid", os.Getpid()))
+	if err := os.WriteFile(descendantPath, []byte(strconv.Itoa(descendant.Process.Pid)), 0600); err != nil {
+		t.Fatal(err)
+	}
 	modelArgs := []string{
 		"--pid", strconv.Itoa(os.Getpid()),
 		"--plugin-version", "test-plugin",
@@ -71,14 +82,6 @@ func TestFakeOpenCodeProcessHelper(t *testing.T) {
 		PID: os.Getpid(), Model: model, Provider: "meta-model",
 	}); err != nil {
 		t.Fatalf("publish fake plugin startup: %v", err)
-	}
-	descendant := exec.Command("sleep", "60")
-	if err := descendant.Start(); err != nil {
-		t.Fatalf("start fake OpenCode descendant: %v", err)
-	}
-	descendantPath := filepath.Join(root, fmt.Sprintf("descendant-%d.pid", os.Getpid()))
-	if err := os.WriteFile(descendantPath, []byte(strconv.Itoa(descendant.Process.Pid)), 0600); err != nil {
-		t.Fatal(err)
 	}
 	_, _ = os.Stdout.Write([]byte(fmt.Sprintf("FAKE-OPENCODE-STARTED-%d\n", os.Getpid())))
 	signals := make(chan os.Signal, 1)
