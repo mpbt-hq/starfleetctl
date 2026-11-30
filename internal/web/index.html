@@ -578,6 +578,7 @@
       <span style="flex:1"></span>
       <span class="pill" onclick="shipToggleTerminal()" id="ship_term_btn" data-i18n="term.toggle" data-i18n-title="term.toggle.tooltip" title="Toggle terminal visibility">Terminal</span>
       <span class="pill" onclick="shipToggleX11Term()" id="ship_x11term_btn" data-i18n="term.x11toggle" data-i18n-title="term.x11toggle.tooltip" title="Toggle X11 terminal visibility">X11-Term</span>
+      <button class="sec" id="ship_restart_btn" style="font-size:11px;padding:3px 8px" onclick="shipRestart()" data-i18n="ship.restart" data-i18n-title="ship.restart.tooltip" title="Restart OpenCode client; keep terminal">↻ Restart</button>
       <span class="pill" style="background:#c33;color:#fff;cursor:pointer" onclick="shipStop()" data-i18n="ship.stop" data-i18n-title="ship.stop.tooltip" title="Stop this ship">Stop</span>
       <button class="x" onclick="history.back()" data-i18n-title="modal.close.tooltip" title="Close">×</button>
     </header>
@@ -698,7 +699,7 @@ const I18N = {
     'sess.note': 'opencode-DB wird read-only gelesen — auch Sessions ohne termctl-Terminal',
     'sess.log': 'opencode.log', 'sess.refresh': 'Aktualisieren', 'sess.loading': 'Lade…',
     'sess.last50': 'letzte 50', 'sess.last200': 'letzte 200',
-    'ship.switch': 'Switch', 'ship.stop': 'Stop', 'ship.chat': 'Chat', 'ship.screen': 'Terminal',
+    'ship.switch': 'Switch', 'ship.restart': 'OpenCode neu starten', 'ship.stop': 'Stop', 'ship.chat': 'Chat', 'ship.screen': 'Terminal',
     'ship.hist': 'Verlauf', 'term.auto': 'Auto-Update: an', 'term.autooff': 'Auto-Update: aus', 'term.toggle': 'Terminal', 'term.x11toggle': 'X11-Term', 'term.x11sent': 'X11-Terminal-Befehl gesendet an ',
     'term.scrollback': 'Scrollback', 'term.live': 'Live-Screen', 'term.loading': 'Lade Terminal...',
     'ship_msg.ph': 'Nachricht an Schiff…', 'ship.send': 'Senden',
@@ -713,6 +714,9 @@ const I18N = {
     'ship.kv.last': 'Zuletzt', 'ship.kv.error': 'Fehler',
     'ship.ago.suffix': 'her', 'ship.nodetail': 'keine Detaildaten',
     'ship.nomodel': 'Kein Modell ausgewählt', 'ship.switchreq': 'Modellwechsel angefordert: ',
+    'ship.restartconfirm': ' OpenCode neu starten? Das bestehende Terminal bleibt erhalten.',
+    'ship.restarting': 'OpenCode wird neu gestartet…', 'ship.restarted': ' OpenCode neu gestartet',
+    'ship.restart.tooltip': 'Nur den OpenCode-Client neu starten; Terminal beibehalten',
     'ship.notext': 'Text fehlt', 'ship.sent': 'gesendet → ', 'ship.stopped': ' gestoppt',
     'ship.stopconfirm': ' stoppen?',
     'chat.empty': 'keine Nachrichten',
@@ -816,7 +820,7 @@ const I18N = {
     'sess.note': 'opencode DB read read-only — including sessions without termctl terminal',
     'sess.log': 'opencode.log', 'sess.refresh': 'Refresh', 'sess.loading': 'Loading…',
     'sess.last50': 'last 50', 'sess.last200': 'last 200',
-    'ship.switch': 'Switch', 'ship.stop': 'Stop', 'ship.chat': 'Chat', 'ship.screen': 'Terminal',
+    'ship.switch': 'Switch', 'ship.restart': 'Restart OpenCode', 'ship.stop': 'Stop', 'ship.chat': 'Chat', 'ship.screen': 'Terminal',
     'ship.hist': 'History', 'term.auto': 'Auto-update: on', 'term.autooff': 'Auto-update: off', 'term.toggle': 'Terminal', 'term.x11toggle': 'X11-Term', 'term.x11sent': 'X11-terminal command sent to ',
     'term.scrollback': 'Scrollback', 'term.live': 'Live screen', 'term.loading': 'Loading terminal...',
     'ship_msg.ph': 'Message to ship…', 'ship.send': 'Send',
@@ -831,6 +835,9 @@ const I18N = {
     'ship.kv.last': 'Last seen', 'ship.kv.error': 'Error',
     'ship.ago.suffix': 'ago', 'ship.nodetail': 'no detail data',
     'ship.nomodel': 'No model selected', 'ship.switchreq': 'Model switch requested: ',
+    'ship.restartconfirm': ' restart OpenCode? The existing terminal will be preserved.',
+    'ship.restarting': 'Restarting OpenCode…', 'ship.restarted': ' OpenCode restarted',
+    'ship.restart.tooltip': 'Restart only the OpenCode client; keep the terminal',
     'ship.notext': 'Text missing', 'ship.sent': 'sent → ', 'ship.stopped': ' stopped',
     'ship.stopconfirm': ' stop?',
     'chat.empty': 'no messages',
@@ -1506,6 +1513,20 @@ async function shipSend(){
     toast(t('ship.sent')+shipCurrent+' ('+r.id+')');
     await loadShipChat(shipCurrent);
   } catch(e){ toast(t('err.prefix')+esc(e.message), true); }
+}
+async function shipRestart(){
+  if (!shipCurrent) return;
+  const btn = document.getElementById('ship_restart_btn');
+  if (!confirm(shipCurrent+t('ship.restartconfirm'))) return;
+  if (btn){ btn.disabled = true; btn.textContent = t('ship.restarting'); }
+  try {
+    await api('/api/ship/'+encodeURIComponent(shipCurrent)+'/restart', {method:'POST'});
+    toast(shipCurrent+t('ship.restarted'));
+    await refresh();
+  } catch(e){ toast(t('err.prefix')+esc(e.message), true); }
+  finally {
+    if (btn){ btn.disabled = false; btn.textContent = t('ship.restart'); }
+  }
 }
 async function shipStop(){
   if (!shipCurrent) return;

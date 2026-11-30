@@ -42,6 +42,10 @@ Click a ship card to open the **ship detail panel** (slide-in from the right):
 - **Verlauf** tab: the ship's opencode session history (list of sessions
   whose title matches the ship name, clickable into the transcript modal)
 - Compose and send a message directly to the ship
+- **Restart OpenCode**: restarts only the OpenCode child through the in-PTY
+  supervisor; the existing `termctl` process, PTY and terminal attachment are
+  preserved. Success is reported only after the supervisor confirms that the
+  replacement is ready. Unsupported legacy/API-mode sessions return an error.
 
 #### Launching a new ship
 
