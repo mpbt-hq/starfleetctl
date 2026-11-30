@@ -1515,13 +1515,14 @@ async function shipSend(){
   } catch(e){ toast(t('err.prefix')+esc(e.message), true); }
 }
 async function shipRestart(){
-  if (!shipCurrent) return;
+  const shipID = shipCurrent;
+  if (!shipID) return;
   const btn = document.getElementById('ship_restart_btn');
-  if (!confirm(shipCurrent+t('ship.restartconfirm'))) return;
+  if (!confirm(shipID+t('ship.restartconfirm'))) return;
   if (btn){ btn.disabled = true; btn.textContent = t('ship.restarting'); }
   try {
-    await api('/api/ship/'+encodeURIComponent(shipCurrent)+'/restart', {method:'POST'});
-    toast(shipCurrent+t('ship.restarted'));
+    await api('/api/ship/'+encodeURIComponent(shipID)+'/restart', {method:'POST'});
+    toast(shipID+t('ship.restarted'));
     await refresh();
   } catch(e){ toast(t('err.prefix')+esc(e.message), true); }
   finally {
