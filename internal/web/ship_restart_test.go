@@ -123,3 +123,23 @@ func TestAPIShipRestartReportsUnsupportedSession(t *testing.T) {
 		t.Fatalf("restart error = %s, want explicit unsupported-mode diagnostic", recorder.Body.String())
 	}
 }
+
+// TestShipDetailIncludesChildRestartAction guards the embedded UI contract.
+func TestShipDetailIncludesChildRestartAction(t *testing.T) {
+	html, err := indexFS.ReadFile("index.html")
+	if err != nil {
+		t.Fatalf("read embedded index.html: %v", err)
+	}
+	for _, want := range []string{
+		`id="ship_restart_btn"`,
+		`onclick="shipRestart()"`,
+		`async function shipRestart()`,
+		`'/api/ship/'+encodeURIComponent(shipCurrent)+'/restart'`,
+		`ship.restartconfirm`,
+		`ship.restarting`,
+	} {
+		if !strings.Contains(string(html), want) {
+			t.Errorf("embedded ship detail UI missing restart contract %q", want)
+		}
+	}
+}
