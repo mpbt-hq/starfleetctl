@@ -4,6 +4,7 @@
 package modelproxy
 
 import (
+	"context"
 	"encoding/json"
 	"os/exec"
 	"regexp"
@@ -23,6 +24,11 @@ type catalogModel struct {
 	Caps    []string
 }
 
+const (
+	catalogTTL             = 5 * time.Minute
+	catalogCommandTimeout  = 5 * time.Second
+)
+
 // catalogStore holds a parsed opencode model catalog with a short TTL.
 type catalogStore struct {
 	mu   sync.Mutex
@@ -33,17 +39,32 @@ type catalogStore struct {
 var catalog = &catalogStore{}
 
 // load returns the parsed opencode catalog, re-running `opencode models
-// --verbose` at most every 5 minutes. Empty on any error (the proxy then
-// serves the listing without enrichment).
+// --verbose` at most every 5 minutes. Catalog enrichment is optional, so a
+// failed or timed-out command is cached as an empty catalog for the same TTL.
+// This keeps a stalled CLI from blocking the proxy's /models endpoint and
+// repeatedly delaying ship startup.
 func (c *catalogStore) load() map[string]catalogModel {
+	return c.loadWithRunner(catalogCommandTimeout, func(ctx context.Context) ([]byte, error) {
+		return exec.CommandContext(ctx, "opencode", "models", "--verbose").Output()
+	})
+}
+
+// loadWithRunner isolates command execution so timeout and negative-cache
+// behavior can be tested without invoking the real OpenCode CLI.
+func (c *catalogStore) loadWithRunner(timeout time.Duration, run func(context.Context) ([]byte, error)) map[string]catalogModel {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.byID != nil && time.Since(c.at) < 5*time.Minute {
+	if c.byID != nil && time.Since(c.at) < catalogTTL {
 		return c.byID
 	}
-	out, err := exec.Command("opencode", "models", "--verbose").Output()
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, err := run(ctx)
 	if err != nil {
-		return nil
+		c.byID = map[string]catalogModel{}
+		c.at = time.Now()
+		return c.byID
 	}
 	byID := parseOpencodeCatalog(string(out))
 	c.byID = byID
