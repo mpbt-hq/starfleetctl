@@ -891,7 +891,7 @@ func TestProductionSupervisorCleansChildAndRunnerCrashes(t *testing.T) {
 			t.Fatal("fake plugin did not eventually publish readiness")
 		}
 		deadline = time.Now().Add(5 * time.Second)
-		var status string
+		status = ""
 		for time.Now().Before(deadline) {
 			status = supervisorPTYRequest(t, socketPath, "STATUS")
 			if strings.HasPrefix(status, "RUNNING ") {
