@@ -417,8 +417,12 @@ func execClientDirect(root, client, shipID, systemPrompt, prompt, model string, 
 
 // execClientTermctl launches the client in a termctl terminal (detached, attachable).
 func execClientTermctl(root, client, shipID, role, systemPrompt, prompt, model string, env []string, args []string, sessionID string) int {
-	// Build inner command for termctl
+	// Build inner command for termctl.
+	commandStarted := time.Now()
+	startID := os.Getenv("STARFLEET_START_ID")
+	startupTraceEvent(shipID, startID, "termctl_command_build", "begin", 0, nil)
 	inner := buildInnerCommand(root, client, shipID, role, systemPrompt, prompt, model, args, sessionID)
+	startupTraceEvent(shipID, startID, "termctl_command_build", "end", time.Since(commandStarted), nil)
 
 	// Compute launch vars
 	pipePath := PipePath(root, shipID)
