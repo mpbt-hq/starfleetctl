@@ -413,8 +413,6 @@ func checkModels(root string) error {
 	return nil
 }
 
-// FindProviderForModel returns the provider ID that serves the given model,
-// or "" if not found. It checks all configured providers.
 // ProviderCatalog is one bounded, parallel snapshot of every configured
 // provider's model metadata. Keep it scoped to one startup operation so
 // validation and config generation share exactly the same discovery results.
