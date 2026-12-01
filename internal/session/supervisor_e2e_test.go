@@ -900,7 +900,14 @@ func TestProductionSupervisorCleansChildAndRunnerCrashes(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 		}
 		if !strings.HasPrefix(status, "RUNNING ") {
-			t.Fatalf("STATUS after plugin readiness = %q, want RUNNING", status)
+			bus, busErr := comms.New(root)
+			var records []comms.StatusRecord
+			if busErr == nil {
+				records = bus.AllStatusRecords()
+			}
+			logPath := filepath.Join(root, ".starfleet-ai", "var", "ships", shipID+".supervisor.stderr.log")
+			logData, _ := os.ReadFile(logPath)
+			t.Fatalf("STATUS after plugin readiness = %q, want RUNNING; records=%+v; supervisor log:\n%s", status, records, logData)
 		}
 		if err := StopShip(root, shipID); err != nil {
 			t.Fatalf("stop early-control-socket ship: %v", err)
