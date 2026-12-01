@@ -4,11 +4,9 @@
 package modelproxy
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -101,14 +99,8 @@ func (c *Config) modelInfoFor(prov Provider) []ModelInfo {
 			}
 			if decodeErr := jsonDecode(resp, &out); decodeErr == nil {
 				return out.Data
-			} else if errors.Is(decodeErr, context.DeadlineExceeded) {
-				return nil
 			}
 		}
-	} else if errors.Is(err, context.DeadlineExceeded) {
-		// The proxy has already had time to query this same upstream. A direct
-		// fallback would duplicate that slow request and extend startup again.
-		return nil
 	}
 	raw, ferr := fetchModelInfo(prov)
 	if ferr != nil {
@@ -181,12 +173,8 @@ func (c *Config) ModelListFor(prov Provider) []string {
 				}
 				sort.Strings(ids)
 				return ids
-			} else if errors.Is(decodeErr, context.DeadlineExceeded) {
-				return nil
 			}
 		}
-	} else if errors.Is(err, context.DeadlineExceeded) {
-		return nil
 	}
 	// Fallback: direct upstream query (no local proxy running).
 	ids, ferr := fetchModels(prov)
