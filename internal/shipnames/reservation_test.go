@@ -48,3 +48,73 @@ func TestConcurrentReserveOnlyOneWinner(t *testing.T) {
 	}
 	if successes != 1 || conflicts != contenders-1 { t.Fatalf("successes=%d conflicts=%d, want 1 and %d", successes, conflicts, contenders-1) }
 }
+
+func TestTransferReservationPIDPreservesMetadata(t *testing.T) {
+	reg := New(t.TempDir())
+	if err := os.MkdirAll(reg.ShipsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(reg.ShipsDir, "Voyager")
+	const reservation = "1234:1700000000:/dev/pts/7\n"
+	if err := os.WriteFile(path, []byte(reservation), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	changed, err := reg.TransferReservationPID("Voyager", 1234, 5678)
+	if err != nil {
+		t.Fatalf("TransferReservationPID: %v", err)
+	}
+	if !changed {
+		t.Fatal("TransferReservationPID did not update matching reservation")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, epoch, tty := parseReservation(string(data))
+	if pid != 5678 || epoch != 1700000000 || tty != "/dev/pts/7" {
+		t.Fatalf("reservation = %q (pid=%d epoch=%d tty=%q), want runner PID and original metadata", data, pid, epoch, tty)
+	}
+}
+
+func TestTransferReservationPIDDoesNotOverwriteChangedOwner(t *testing.T) {
+	reg := New(t.TempDir())
+	if err := os.MkdirAll(reg.ShipsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(reg.ShipsDir, "Voyager")
+	const reservation = "4321:1700000001:/dev/pts/8\n"
+	if err := os.WriteFile(path, []byte(reservation), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	changed, err := reg.TransferReservationPID("Voyager", 1234, 5678)
+	if err != nil {
+		t.Fatalf("TransferReservationPID: %v", err)
+	}
+	if changed {
+		t.Fatal("TransferReservationPID overwrote a reservation owned by another PID")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != reservation {
+		t.Fatalf("reservation changed to %q, want unchanged %q", data, reservation)
+	}
+}
+
+func TestTransferReservationPIDRejectsInvalidPIDs(t *testing.T) {
+	reg := New(t.TempDir())
+	for _, tc := range []struct {
+		expected int
+		runner   int
+	}{
+		{0, 5678},
+		{1234, 0},
+	} {
+		if _, err := reg.TransferReservationPID("Voyager", tc.expected, tc.runner); err == nil {
+			t.Errorf("TransferReservationPID(%d, %d) succeeded, want error", tc.expected, tc.runner)
+		}
+	}
+}

@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/metux/starfleetctl/internal/shipnames"
 )
 
 // readShipConfig decodes a generated per-ship opencode config.
@@ -343,5 +346,40 @@ func TestCleanupOpencodeConfigFilesRemovesAllGenerations(t *testing.T) {
 	}
 	if _, err := os.Stat(paths[3]); err != nil {
 		t.Fatalf("cleanup removed another ship's config: %v", err)
+	}
+}
+
+func TestTransferShipReservationToRunner(t *testing.T) {
+	root := t.TempDir()
+	reg := shipnames.New(root)
+	if err := reg.Reserve("Voyager"); err != nil {
+		t.Fatalf("reserve Voyager: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(PidPath(root, "Voyager")), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const runnerPID = 5678
+	if err := os.WriteFile(PidPath(root, "Voyager"), []byte(strconv.Itoa(runnerPID)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	transferred, err := transferShipReservationToRunner(root, "Voyager", os.Getpid())
+	if err != nil {
+		t.Fatalf("transferShipReservationToRunner: %v", err)
+	}
+	if !transferred {
+		t.Fatal("reservation was not transferred")
+	}
+	reservation, ok := reg.Lookup("Voyager")
+	if !ok {
+		t.Fatal("Voyager reservation disappeared")
+	}
+	fields := strings.SplitN(reservation, ":", 2)
+	if len(fields) != 2 {
+		t.Fatalf("invalid reservation %q", reservation)
+	}
+	pid, err := strconv.Atoi(fields[0])
+	if err != nil || pid != runnerPID {
+		t.Fatalf("reservation PID = %d, want runner PID %d", pid, runnerPID)
 	}
 }

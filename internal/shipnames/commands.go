@@ -254,6 +254,63 @@ type StatusRecord struct {
 	Note    string `json:"note"`
 }
 
+
+// TransferReservationPID changes a ship reservation from the launching
+// process to the spawned runner. It updates the file only while the recorded
+// PID still matches expectedPID, and preserves the reservation timestamp and
+// TTY so a concurrent reassignment is never overwritten.
+func (r *Registry) TransferReservationPID(name string, expectedPID, runnerPID int) (bool, error) {
+	if expectedPID <= 0 || runnerPID <= 0 {
+		return false, fmt.Errorf("transfer reservation: invalid PID transition %d -> %d", expectedPID, runnerPID)
+	}
+	if err := os.MkdirAll(r.ShipsDir, 0o755); err != nil {
+		return false, err
+	}
+	lh, err := r.assignLock()
+	if err != nil {
+		return false, err
+	}
+	defer lh.Close()
+
+	path, err := r.shipFile(name)
+	if err != nil {
+		return false, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	currentPID, epoch, tty := parseReservation(string(data))
+	if currentPID != expectedPID {
+		return false, nil
+	}
+
+	tmp, err := os.CreateTemp(r.ShipsDir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return false, err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := fmt.Fprintf(tmp, "%d:%d:%s\n", runnerPID, epoch, tty); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func writeReservation(path string) error {
 	tty := currentTTY()
 	content := fmt.Sprintf("%d:%d:%s\n", os.Getpid(), time.Now().Unix(), tty)
