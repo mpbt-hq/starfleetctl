@@ -1160,8 +1160,8 @@ func spawnSessionAt(root string, vars *LaunchVars, logPath string) (retErr error
 	if role == "ship" {
 		target = shipnames.FlagshipName(root)
 	}
-	childEnv := shipProcessEnv(os.Environ(), vars.ShipID, role, target, launchType, vars.Class)
-	childEnv = append(childEnv, "MPBT_WORKSPACE_ROOT="+root, "STARFLEET_START_ID="+vars.StartID)
+	childEnv := shipProcessEnv(os.Environ(), vars.ShipID, role, target, launchType, vars.Class, vars.StartID)
+	childEnv = append(childEnv, "MPBT_WORKSPACE_ROOT="+root)
 
 	// Open log file for child output (so it doesn't inherit parent's stdout/stderr
 	// which get closed when starfleetctl exits)
