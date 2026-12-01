@@ -1142,6 +1142,7 @@ func spawnSessionAt(root string, vars *LaunchVars, logPath string) error {
 			Parent:     parent,
 			Provider:   provider,
 			Model:      vars.Model,
+			PID:        cmd.Process.Pid,
 		})
 	}
 	return nil
