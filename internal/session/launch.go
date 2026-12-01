@@ -1134,14 +1134,21 @@ func spawnSessionAt(root string, vars *LaunchVars, logPath string) (retErr error
 	spawnTraceStarted := time.Now()
 	startupTraceEvent(vars.ShipID, vars.StartID, "termctl_spawn", "begin", 0, nil)
 	defer func() { startupTraceEvent(vars.ShipID, vars.StartID, "termctl_spawn", "end", time.Since(spawnTraceStarted), retErr) }()
-	// Ensure pipe directory exists
+	// Ensure pipe directory exists.
+	stage := time.Now()
+	startupTraceEvent(vars.ShipID, vars.StartID, "termctl_pipe_dir", "begin", 0, nil)
 	if err := os.MkdirAll(filepath.Dir(vars.PipePath), 0o755); err != nil {
+		startupTraceEvent(vars.ShipID, vars.StartID, "termctl_pipe_dir", "end", time.Since(stage), err)
 		return fmt.Errorf("mkdir pipe dir: %w", err)
 	}
+	startupTraceEvent(vars.ShipID, vars.StartID, "termctl_pipe_dir", "end", time.Since(stage), nil)
 
 	// Spawn child process that runs termctl-run and blocks on h.Run()
 	// The child inherits the workspace root via MPBT_WORKSPACE_ROOT
+	stage = time.Now()
+	startupTraceEvent(vars.ShipID, vars.StartID, "termctl_executable_path", "begin", 0, nil)
 	self, err := os.Executable()
+	startupTraceEvent(vars.ShipID, vars.StartID, "termctl_executable_path", "end", time.Since(stage), err)
 	if err != nil {
 		return fmt.Errorf("os.Executable: %w", err)
 	}
@@ -1157,9 +1164,12 @@ func spawnSessionAt(root string, vars *LaunchVars, logPath string) (retErr error
 		launchType = "background"
 	}
 	target := ""
+	stage = time.Now()
+	startupTraceEvent(vars.ShipID, vars.StartID, "termctl_child_identity", "begin", 0, nil)
 	if role == "ship" {
 		target = shipnames.FlagshipName(root)
 	}
+	startupTraceEvent(vars.ShipID, vars.StartID, "termctl_child_identity", "end", time.Since(stage), nil)
 	childEnv := shipProcessEnv(os.Environ(), vars.ShipID, role, target, launchType, vars.Class, vars.StartID)
 	childEnv = append(childEnv, "MPBT_WORKSPACE_ROOT="+root)
 
@@ -1170,8 +1180,11 @@ func spawnSessionAt(root string, vars *LaunchVars, logPath string) (retErr error
 		_ = os.MkdirAll(logDir, 0o755)
 		logPath = filepath.Join(logDir, vars.ShipID+".log")
 	}
+	stage = time.Now()
+	startupTraceEvent(vars.ShipID, vars.StartID, "termctl_log_open", "begin", 0, nil)
 	_ = os.MkdirAll(filepath.Dir(logPath), 0o755)
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	startupTraceEvent(vars.ShipID, vars.StartID, "termctl_log_open", "end", time.Since(stage), err)
 	if err != nil {
 		return fmt.Errorf("open log file: %w", err)
 	}
@@ -1186,10 +1199,13 @@ func spawnSessionAt(root string, vars *LaunchVars, logPath string) (retErr error
 	// with EPERM. The child owns its own session via the PTY; we just detach
 	// stdio above and SIGHUP is ignored inside RunTermctl.
 	spawnStarted := time.Now()
+	startupTraceEvent(vars.ShipID, vars.StartID, "termctl_cmd_start", "begin", 0, nil)
 	if err := cmd.Start(); err != nil {
+		startupTraceEvent(vars.ShipID, vars.StartID, "termctl_cmd_start", "end", time.Since(spawnStarted), err)
 		_ = logFile.Close()
 		return fmt.Errorf("spawn termctl-run: %w", err)
 	}
+	startupTraceEvent(vars.ShipID, vars.StartID, "termctl_cmd_start", "end", time.Since(spawnStarted), nil)
 	fmt.Fprintf(os.Stderr, "ship startup: termctl-run for %s spawned in %s\n", vars.ShipID, time.Since(spawnStarted))
 
 	// The child inherited the log descriptor; close the parent's copy and
@@ -1199,11 +1215,15 @@ func spawnSessionAt(root string, vars *LaunchVars, logPath string) (retErr error
 
 	// Write PID file for liveness checking
 	pidPath := PidPath(root, vars.ShipID)
+	stage = time.Now()
+	startupTraceEvent(vars.ShipID, vars.StartID, "termctl_pidfile", "begin", 0, nil)
 	if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d", cmd.Process.Pid)), 0o644); err != nil {
+		startupTraceEvent(vars.ShipID, vars.StartID, "termctl_pidfile", "end", time.Since(stage), err)
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return fmt.Errorf("write pid file: %w", err)
 	}
+	startupTraceEvent(vars.ShipID, vars.StartID, "termctl_pidfile", "end", time.Since(stage), nil)
 	go func() {
 		if err := cmd.Wait(); err != nil {
 			fmt.Fprintf(os.Stderr, "spawnSessionAt: termctl-run for %s exited: %v\n", vars.ShipID, err)
@@ -1216,7 +1236,11 @@ func spawnSessionAt(root string, vars *LaunchVars, logPath string) (retErr error
 	if vars.ReleaseFull != "" {
 		os.Setenv("PROJECT", vars.ReleaseFull)
 	}
-	if bus, err := comms.New(root); err == nil {
+	stage = time.Now()
+	startupTraceEvent(vars.ShipID, vars.StartID, "termctl_comms_init", "begin", 0, nil)
+	bus, busErr := comms.New(root)
+	startupTraceEvent(vars.ShipID, vars.StartID, "termctl_comms_init", "end", time.Since(stage), busErr)
+	if busErr == nil {
 		bus.ShipID = vars.ShipID
 		bus.ShipIDSet = true
 		provider := vars.Provider
@@ -1231,13 +1255,16 @@ func spawnSessionAt(root string, vars *LaunchVars, logPath string) (retErr error
 		if parent == "" {
 			parent = shipnames.FlagshipName(root)
 		}
-		_ = bus.DoStatus("starting", "launched via agent-run ("+vars.Client+")", comms.StatusPatch{
+		stage = time.Now()
+		startupTraceEvent(vars.ShipID, vars.StartID, "termctl_initial_heartbeat", "begin", 0, nil)
+		statusErr := bus.DoStatus("starting", "launched via agent-run ("+vars.Client+")", comms.StatusPatch{
 			LaunchType: launchType,
 			Parent:     parent,
 			Provider:   provider,
 			Model:      vars.Model,
 			PID:        cmd.Process.Pid,
 		})
+		startupTraceEvent(vars.ShipID, vars.StartID, "termctl_initial_heartbeat", "end", time.Since(stage), statusErr)
 	}
 	return nil
 }
