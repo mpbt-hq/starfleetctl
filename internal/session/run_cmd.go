@@ -467,7 +467,7 @@ func execClientDirect(root, client, shipID, systemPrompt, prompt, model string, 
 	fmt.Fprintf(os.Stderr,
 		"starfleet-startup at=%s start_id=%q ship=%q pid=%d phase=\"client_process\" event=\"begin\" stdin_tty=%t stdout_tty=%t stderr_tty=%t\n",
 		time.Now().Format(time.RFC3339Nano), startID, shipID, os.Getpid(),
-		isTerminalFile(cmd.Stdin), isTerminalFile(cmd.Stdout), isTerminalFile(cmd.Stderr))
+		isTerminalFile(os.Stdin), isTerminalFile(os.Stdout), isTerminalFile(os.Stderr))
 	runErr := cmd.Run()
 	traceClientProcessExit(shipID, startID, processStarted, cmd, runErr)
 
