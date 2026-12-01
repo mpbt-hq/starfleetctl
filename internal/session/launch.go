@@ -810,6 +810,9 @@ func RestartShip(root, shipID, model string) error {
 		}
 		return fmt.Errorf("inspect ship %s restart socket: %w", shipID, err)
 	}
+	if err := waitForSupervisorReady(socketPath, supervisorReadyTimeout); err != nil {
+		return fmt.Errorf("ship %s is not ready for restart: %w", shipID, err)
+	}
 	response, err := sendShipControlCommand(socketPath, command)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -821,6 +824,29 @@ func RestartShip(root, shipID, model string) error {
 		return fmt.Errorf("ship %s restart rejected: %w", shipID, err)
 	}
 	return nil
+}
+
+func waitForSupervisorReady(socketPath string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		status, err := sendShipControlCommand(socketPath, "STATUS")
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(status, "RUNNING ") {
+			return nil
+		}
+		if status == "STOPPED" {
+			return errors.New("supervisor child stopped before plugin/model readiness")
+		}
+		if !strings.HasPrefix(status, "PREPARING") && !strings.HasPrefix(status, "STARTING ") {
+			return fmt.Errorf("unexpected supervisor status %q", status)
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("timed out after %s waiting for plugin/model readiness", timeout)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // stopRequestedMarkerPath returns the path to the stop-requested marker file.
