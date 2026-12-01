@@ -130,7 +130,7 @@ duration and number of discovered models; they never include API keys.
 
 The launcher-side records are written to the invoking console. The detached
 `termctl-run` process and its supervisor write to the per-ship log/PTY; inspect
-`.starfleet-ai/logs/<ship>.log` (or the configured ship log) while a launch is
+`.starfleet-ai/var/ships/<ship>.log` (or the configured ship log) while a launch is
 still preparing. A missing `run_client_env` end event localizes a stall to
 client environment construction; after that, the last `termctl_*` phase
 identifies the exact spawn/Comms operation that has not returned.
