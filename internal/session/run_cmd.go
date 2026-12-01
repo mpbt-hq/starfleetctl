@@ -384,6 +384,9 @@ func processExitDetails(cmd *exec.Cmd, runErr error) clientProcessExitDetails {
 }
 
 func isTerminalFile(file *os.File) bool {
+	if file == nil {
+		return false
+	}
 	info, err := file.Stat()
 	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
@@ -391,7 +394,7 @@ func isTerminalFile(file *os.File) bool {
 func traceClientProcessExit(shipID, startID string, started time.Time, cmd *exec.Cmd, runErr error) {
 	details := processExitDetails(cmd, runErr)
 	fmt.Fprintf(os.Stderr,
-		"starfleet-startup at=%s start_id=%q ship=%q pid=%d phase="client_process" event="exit" elapsed=%s exit_code=%d signal=%q core_dumped=%t wait_error=%q\n",
+		"starfleet-startup at=%s start_id=%q ship=%q pid=%d phase=\"client_process\" event=\"exit\" elapsed=%s exit_code=%d signal=%q core_dumped=%t wait_error=%q\n",
 		time.Now().Format(time.RFC3339Nano), startID, shipID, os.Getpid(),
 		time.Since(started), details.ExitCode, details.Signal, details.CoreDumped, details.WaitError)
 }
@@ -461,7 +464,7 @@ func execClientDirect(root, client, shipID, systemPrompt, prompt, model string, 
 	startID := os.Getenv("STARFLEET_START_ID")
 	processStarted := time.Now()
 	fmt.Fprintf(os.Stderr,
-		"starfleet-startup at=%s start_id=%q ship=%q pid=%d phase="client_process" event="begin" stdin_tty=%t stdout_tty=%t stderr_tty=%t\n",
+		"starfleet-startup at=%s start_id=%q ship=%q pid=%d phase=\"client_process\" event=\"begin\" stdin_tty=%t stdout_tty=%t stderr_tty=%t\n",
 		time.Now().Format(time.RFC3339Nano), startID, shipID, os.Getpid(),
 		isTerminalFile(cmd.Stdin), isTerminalFile(cmd.Stdout), isTerminalFile(cmd.Stderr))
 	runErr := cmd.Run()
