@@ -5,6 +5,7 @@ package session
 
 import (
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -107,5 +108,51 @@ func TestBuildInnerCommandDoesNotLeakParentShipIdentity(t *testing.T) {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("inner command missing %q: %s", want, cmd)
 		}
+	}
+}
+
+
+func TestProcessExitDetails(t *testing.T) {
+	t.Run("successful exit", func(t *testing.T) {
+		cmd := exec.Command("sh", "-c", "exit 0")
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("run helper: %v", err)
+		}
+		got := processExitDetails(cmd, nil)
+		if got.ExitCode != 0 || got.Signal != "" || got.WaitError != "" {
+			t.Fatalf("unexpected successful exit details: %+v", got)
+		}
+	})
+
+	t.Run("nonzero exit", func(t *testing.T) {
+		cmd := exec.Command("sh", "-c", "exit 7")
+		err := cmd.Run()
+		got := processExitDetails(cmd, err)
+		if got.ExitCode != 7 || got.Signal != "" || got.WaitError == "" {
+			t.Fatalf("unexpected nonzero exit details: %+v", got)
+		}
+	})
+
+	t.Run("signal termination", func(t *testing.T) {
+		cmd := exec.Command("sh", "-c", "kill -TERM $$")
+		err := cmd.Run()
+		got := processExitDetails(cmd, err)
+		if got.ExitCode != -1 || got.Signal == "" || got.WaitError == "" {
+			t.Fatalf("unexpected signal exit details: %+v", got)
+		}
+	})
+}
+
+func TestIsTerminalFile(t *testing.T) {
+	if isTerminalFile(nil) {
+		t.Fatal("nil file must not be a terminal")
+	}
+	file, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("open /dev/null: %v", err)
+	}
+	defer file.Close()
+	if isTerminalFile(file) {
+		t.Fatal("/dev/null must not be reported as a terminal")
 	}
 }
