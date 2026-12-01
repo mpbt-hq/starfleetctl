@@ -120,10 +120,20 @@ elapsed time. The same identifier is propagated from the launcher through
 different processes can be correlated.
 
 The trace covers terminal-run preparation, model-proxy configuration,
-per-provider catalog discovery, model validation, generated config, terminal
-spawn, supervisor control-socket publication, OpenCode exec and plugin/model
-readiness. Provider records include the provider ID, request duration and
-number of discovered models; they never include API keys.
+per-provider catalog discovery, model validation, generated config, client
+environment construction, client dispatch, termctl command construction and
+each termctl spawn step (pipe directory, executable lookup, child identity,
+log open, process start, PID file, Comms initialization and initial heartbeat),
+followed by supervisor control-socket publication, OpenCode exec and
+plugin/model readiness. Provider records include the provider ID, request
+duration and number of discovered models; they never include API keys.
+
+The launcher-side records are written to the invoking console. The detached
+`termctl-run` process and its supervisor write to the per-ship log/PTY; inspect
+`.starfleet-ai/logs/<ship>.log` (or the configured ship log) while a launch is
+still preparing. A missing `run_client_env` end event localizes a stall to
+client environment construction; after that, the last `termctl_*` phase
+identifies the exact spawn/Comms operation that has not returned.
 
 For an interactive launch, pre-spawn records are printed on the invoking
 console and supervisor records are also visible on the ship's PTY. Detached
