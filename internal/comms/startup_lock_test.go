@@ -53,5 +53,13 @@ func TestNonStartupBusLockKeepsDefaultTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lockBus: %v", err)
 	}
-	lock.Close()
+	defer lock.Close()
+
+	holder, err := os.ReadFile(filepath.Join(bus.BusDir, ".lock"))
+	if err != nil {
+		t.Fatalf("read lock holder: %v", err)
+	}
+	if !strings.Contains(string(holder), "cmd=starfleetctl-comms") {
+		t.Fatalf("expected Comms lock holder label, got %q", holder)
+	}
 }

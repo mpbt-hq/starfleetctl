@@ -35,9 +35,9 @@ func (b *Bus) lockBus() (*flock.Handle, error) {
 		fmt.Fprintf(os.Stderr,
 			"starfleet-startup at=%s start_id=%q ship=%q pid=%d phase=\"comms_bus_lock\" event=\"begin\"\n",
 			time.Now().Format(time.RFC3339Nano), startID, os.Getenv("STARFLEET_SHIP_ID"), os.Getpid())
-		lock, err := flock.Lock(filepath.Join(b.BusDir, ".lock"), flock.Options{Timeout: timeout})
+		lock, err := flock.Lock(filepath.Join(b.BusDir, ".lock"), flock.Options{Timeout: timeout, HolderLabel: "starfleetctl-comms"})
 		trace("end", err)
 		return lock, err
 	}
-	return flock.Lock(filepath.Join(b.BusDir, ".lock"), flock.Options{Timeout: timeout})
+	return flock.Lock(filepath.Join(b.BusDir, ".lock"), flock.Options{Timeout: timeout, HolderLabel: "starfleetctl-comms"})
 }
