@@ -424,7 +424,9 @@ func execClientTermctl(root, client, shipID, role, systemPrompt, prompt, model s
 	inner := buildInnerCommand(root, client, shipID, role, systemPrompt, prompt, model, args, sessionID)
 	startupTraceEvent(shipID, startID, "termctl_command_build", "end", time.Since(commandStarted), nil)
 
-	// Compute launch vars
+	// Compute launch vars.
+	launchVarsStarted := time.Now()
+	startupTraceEvent(shipID, startID, "termctl_launch_vars", "begin", 0, nil)
 	pipePath := PipePath(root, shipID)
 	logPath := LogPath(root, shipID)
 
@@ -440,6 +442,7 @@ func execClientTermctl(root, client, shipID, role, systemPrompt, prompt, model s
 		Provider:   providerFromModel(model),
 		StartID:    os.Getenv("STARFLEET_START_ID"),
 	}
+	startupTraceEvent(shipID, startID, "termctl_launch_vars", "end", time.Since(launchVarsStarted), nil)
 
 	if err := spawnSessionAt(root, vars, logPath); err != nil {
 		fmt.Fprintln(os.Stderr, "run:", err)
