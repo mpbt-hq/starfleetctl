@@ -17,6 +17,7 @@ import (
 	"io"
 	"log"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -61,7 +62,10 @@ type Server struct {
 // (e.g. ":8080" or "127.0.0.1:8080"). The comms board identity is taken
 // from the environment exactly like `comms` (STARFLEET_SHIP_ID etc.).
 func New(root, addr string) (*Server, error) {
+	stage := time.Now()
+	log.Printf("web startup: initializing comms")
 	b, err := comms.New(root)
+	log.Printf("web startup: comms initialization took %s", time.Since(stage))
 	if err != nil {
 		return nil, fmt.Errorf("web: comms: %w", err)
 	}
@@ -71,7 +75,10 @@ func New(root, addr string) (*Server, error) {
 	// launched from. Without this, the frontend would appear on the bus under
 	// whatever STARFLEET_SHIP_ID the launching shell happened to
 	// export (or user@host), which is why it could show the wrong ship name.
+	log.Printf("web startup: loading web identity config")
+	stage = time.Now()
 	if cfg, cerr := config.Load(root); cerr == nil {
+		log.Printf("web startup: identity config load took %s", time.Since(stage))
 		shipID := os.Getenv("STARFLEET_WEB_SHIP_ID")
 		if shipID == "" {
 			shipID = cfg.Web.ShipID
@@ -87,11 +94,17 @@ func New(root, addr string) (*Server, error) {
 			}
 		}
 	}
+	log.Printf("web startup: initializing dashboard")
+	stage = time.Now()
 	d, err := dashboard.New(root)
+	log.Printf("web startup: dashboard initialization took %s", time.Since(stage))
 	if err != nil {
 		return nil, fmt.Errorf("web: dashboard: %w", err)
 	}
+	log.Printf("web startup: initializing SOP")
+	stage = time.Now()
 	sopInst, err := sop.New(root)
+	log.Printf("web startup: SOP initialization took %s", time.Since(stage))
 	if err != nil {
 		return nil, fmt.Errorf("web: sop: %w", err)
 	}
@@ -175,16 +188,34 @@ func (s *Server) Run() error {
 		interval = 300 * time.Second
 	}
 
-	// Post initial heartbeat to register on the fleet board.
+	// Bind before reporting readiness. The old ListenAndServe call happened
+	// after the "listening" log line, so bind failures looked like successful
+	// starts in web.log.
+	stage := time.Now()
+	listener, err := net.Listen("tcp", s.Addr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", s.Addr, err)
+	}
+	log.Printf("web startup: socket bind on %s took %s", s.Addr, time.Since(stage))
+	defer listener.Close()
+	fmt.Printf("starfleet web: listening on http://%s  (workspace: %s)\n", s.Addr, s.Root)
+
+	// Start accepting HTTP immediately after the socket is bound; initial
+	// heartbeat I/O must not delay the readiness probe.
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- http.Serve(listener, s.mux)
+	}()
+
+	stage = time.Now()
 	_ = s.bus.DoStatus("idle", "web console", comms.StatusPatch{
 		LaunchType: "web",
 	})
+	log.Printf("web startup: initial comms heartbeat took %s", time.Since(stage))
 
-	// Periodic heartbeat refresh so the board sees a live ship.
 	done := make(chan struct{})
 	go s.heartbeatLoop(interval, done)
 
-	// Clean shutdown on SIGINT/SIGTERM: clear heartbeat from board.
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
@@ -194,8 +225,7 @@ func (s *Server) Run() error {
 		os.Exit(0)
 	}()
 
-	fmt.Printf("starfleet web: listening on http://%s  (workspace: %s)\n", s.Addr, s.Root)
-	err := http.ListenAndServe(s.Addr, s.mux)
+	err = <-serveDone
 	close(done)
 	_ = s.bus.DoClear()
 	return err
@@ -2764,7 +2794,10 @@ func Run(root string, args []string) int {
 
 // runStart handles `web start [--addr …] [--no-browser]`.
 func runStart(root string, args []string) int {
+	stage := time.Now()
+	log.Printf("web startup: loading listener config")
 	cfg, err := config.Load(root)
+	log.Printf("web startup: listener config load took %s", time.Since(stage))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "web start:", err)
 		return 1

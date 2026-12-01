@@ -615,11 +615,6 @@ func LaunchShip(root string, o LaunchShipOpts) (string, error) {
 	if effectiveModel == "" {
 		effectiveModel = "nvidia/nemotron-3-ultra-550b-a55b"
 	}
-	// Validate that the requested model is available from the provider.
-	// This is now a HARD STOP — if model is not available, launch fails.
-	if err := validateModelAvailable(root, effectiveModel); err != nil {
-		return "", fmt.Errorf("model validation failed: %w", err)
-	}
 
 	// Native API mode: spawn opencode serve with UDS instead of termctl
 	mode = o.Mode
@@ -627,6 +622,11 @@ func LaunchShip(root string, o LaunchShipOpts) (string, error) {
 		mode = "pty"
 	}
 	if mode == "api" {
+		// API mode starts OpenCode directly, without the in-PTY supervisor;
+		// validate here. PTY mode validates once in shipSupervisor.prepareChild.
+		if err := validateModelAvailable(root, effectiveModel); err != nil {
+			return "", fmt.Errorf("model validation failed: %w", err)
+		}
 		socketPath := opencode.SocketPath(root, name)
 		// Clean up any stale socket file
 		os.Remove(socketPath)
@@ -693,7 +693,9 @@ func LaunchShip(root string, o LaunchShipOpts) (string, error) {
 	}
 	if vars.Provider=="" { vars.Provider=providerFromModel(effectiveModel) }
 	if err:=spawnSessionAt(root,vars,logPath);err!=nil{return "",err}
-	if err:=waitForSupervisorSocket(root,name,supervisorReadyTimeout);err!=nil{return "",fmt.Errorf("ship %s did not become ready: %w",name,err)}
+	readyStarted := time.Now()
+	if err:=waitForSupervisorSocket(root,name,supervisorReadyTimeout);err!=nil{return "",fmt.Errorf("ship %s did not become ready after %s: %w",name,time.Since(readyStarted),err)}
+	fmt.Fprintf(os.Stderr, "ship startup: %s supervisor socket ready after %s\n", name, time.Since(readyStarted))
 	return name,nil
 }
 
@@ -874,7 +876,9 @@ func generateOpencodeConfigAt(root, shipID, launchType string, unrestricted bool
 	// upstreams. Only applies when model-proxy.yaml exists with providers.
 	// The per-ship apiKey (ShipKey) lets the proxy attribute requests to
 	// this ship.
+	providerConfigStarted := time.Now()
 	proxyProviders := modelproxy.ProviderConfigs(root, shipID)
+	fmt.Fprintf(os.Stderr, "ship startup: provider model metadata discovery for %s took %s\n", shipID, time.Since(providerConfigStarted))
 
 	// Resolve the model to include the correct provider prefix if served by
 	// a model-proxy provider. This ensures opencode can resolve the model
@@ -1087,10 +1091,12 @@ func spawnSessionAt(root string, vars *LaunchVars, logPath string) error {
 	// be the session leader itself (Setsid+Setctty). A double setsid fails
 	// with EPERM. The child owns its own session via the PTY; we just detach
 	// stdio above and SIGHUP is ignored inside RunTermctl.
+	spawnStarted := time.Now()
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
 		return fmt.Errorf("spawn termctl-run: %w", err)
 	}
+	fmt.Fprintf(os.Stderr, "ship startup: termctl-run for %s spawned in %s\n", vars.ShipID, time.Since(spawnStarted))
 
 	// The child inherited the log descriptor; close the parent's copy and
 	// reap termctl-run asynchronously so long-lived daemons do not accumulate
@@ -1106,7 +1112,7 @@ func spawnSessionAt(root string, vars *LaunchVars, logPath string) error {
 	}
 	go func() {
 		if err := cmd.Wait(); err != nil {
-			fmt.Fprintf(os.Stderr, "spawnSessionAt: termctl-run for %s exited: %v\\n", vars.ShipID, err)
+			fmt.Fprintf(os.Stderr, "spawnSessionAt: termctl-run for %s exited: %v\n", vars.ShipID, err)
 		}
 	}()
 
@@ -1183,7 +1189,10 @@ func RunTermctl(root string, args []string) int {
 	}
 
 	// Load terminal config from web.yaml
+	stage := time.Now()
+	fmt.Fprintln(os.Stderr, "ship startup: termctl-run loading config")
 	cfg, cerr := config.Load(root)
+	fmt.Fprintf(os.Stderr, "ship startup: termctl-run config load took %s\n", time.Since(stage))
 	if cerr != nil {
 		fmt.Fprintf(os.Stderr, "termctl-run: config load: %v\n", cerr)
 	}
@@ -1233,6 +1242,7 @@ func RunTermctl(root string, args []string) int {
 	}
 
 	// Build termctl handle
+	stage = time.Now()
 	h, err := termctl.New(
 		termctl.WithName(shipID),
 		termctl.WithTitle("starfleet: "+shipID),
@@ -1279,18 +1289,20 @@ func RunTermctl(root string, args []string) int {
 			}
 		}),
 	)
+	fmt.Fprintf(os.Stderr, "ship startup: termctl.New took %s\n", time.Since(stage))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "termctl.New: %v\n", err)
 		return 1
 	}
 
+	stage = time.Now()
 	fmt.Fprintf(os.Stderr, "termctl-run: starting Run()\n")
 	// Block until shell exits
 	if err := h.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "termctl.Run: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(os.Stderr, "termctl-run: Run() returned\n")
+	fmt.Fprintf(os.Stderr, "termctl-run: Run() returned after %s\n", time.Since(stage))
 	return 0
 }
 
@@ -1300,6 +1312,10 @@ func RunTermctl(root string, args []string) int {
 // back to the default model). This is a hard stop — launch fails if model
 // is not available.
 func validateModelAvailable(root, model string) error {
+	started := time.Now()
+	defer func() {
+		fmt.Fprintf(os.Stderr, "ship startup: model validation for %s took %s\n", model, time.Since(started))
+	}()
 	if model == "" {
 		return nil // will use default
 	}

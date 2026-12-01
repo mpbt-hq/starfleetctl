@@ -88,7 +88,7 @@ func (c *Config) modelInfoFor(prov Provider) []ModelInfo {
 		}
 		return infos
 	}
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: modelCatalogProxyTimeout}
 	resp, err := client.Get(c.proxyBaseURL() + "/models?provider=" + prov.ID)
 	if err == nil {
 		defer resp.Body.Close()
@@ -113,6 +113,11 @@ func (c *Config) modelInfoFor(prov Provider) []ModelInfo {
 	return infos
 }
 
+// The local proxy may populate a cold model cache by querying the upstream,
+// whose own HTTP timeout is 15 seconds. Keep this slightly longer so callers
+// do not abandon that request and immediately issue a duplicate direct query.
+const modelCatalogProxyTimeout = 16 * time.Second
+
 // ModelListFor returns the model IDs served by one provider, best-effort:
 // first via the running local proxy (its /v1/models query), falling back to a
 // direct upstream query so config generation still works before the daemon
@@ -136,7 +141,7 @@ func (c *Config) ModelListFor(prov Provider) []string {
 		sort.Strings(ids)
 		return ids
 	}
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: modelCatalogProxyTimeout}
 	// Prefer the local proxy: it has fresher data and shares the code path
 	// ships actually use. Query is per-provider, so no cross-talk.
 	resp, err := client.Get(c.proxyBaseURL() + "/models?provider=" + prov.ID)
@@ -364,7 +369,7 @@ func ProxyModelInfos(root string) []ModelInfo {
 // proxyModelInfosViaLocal queries the running local proxy for one provider's
 // model catalog (enriched with label/context/caps).
 func proxyModelInfosViaLocal(cfg *Config, prov Provider) ([]ModelInfo, bool) {
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: modelCatalogProxyTimeout}
 	resp, err := client.Get(cfg.proxyBaseURL() + "/models?provider=" + prov.ID)
 	if err != nil {
 		return nil, false

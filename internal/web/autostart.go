@@ -21,25 +21,30 @@ import (
 
 	"github.com/metux/starfleetctl/internal/config"
 	"github.com/metux/starfleetctl/internal/envkeys"
-	"github.com/metux/starfleetctl/internal/util"
 )
 
 const (
 	defaultListenAddr = "0.0.0.0:8080"
 	defaultPIDFile    = ".starfleet-ai/var/web.pid"
+	defaultStartingPIDFile = ".starfleet-ai/var/web.starting.pid"
 	defaultLogFile    = ".starfleet-ai/var/log/web.log"
+
+	webStartupTimeout = 2 * time.Minute
+	webStartupPoll    = 250 * time.Millisecond
 )
 
 // autostartConfig holds resolved paths for autostart.
 type autostartConfig struct {
-	PIDFile string
-	LogFile string
+	PIDFile         string
+	StartingPIDFile string
+	LogFile         string
 }
 
 // DefaultAutostartConfig returns default paths resolved to absolute.
 func DefaultAutostartConfig(root string) autostartConfig {
 	return autostartConfig{
-		PIDFile: filepath.Join(root, defaultPIDFile),
+		PIDFile:         filepath.Join(root, defaultPIDFile),
+		StartingPIDFile: filepath.Join(root, defaultStartingPIDFile),
 		LogFile: filepath.Join(root, defaultLogFile),
 	}
 }
@@ -54,8 +59,9 @@ func DefaultAutostartConfig(root string) autostartConfig {
 // running" back — the port was open, the process just could not accept.
 //
 // So probe the application, not the socket: one real HTTP request, a bounded
-// timeout, and require a 2xx. A hung server now fails the probe, which lets
-// Autostart notice and replace it.
+// timeout, and require a 2xx. Autostart can then distinguish a serving daemon
+// from one that is still starting or no longer accepting requests; it never
+// spawns a duplicate while the original workspace process is still alive.
 func IsWebServerRunning(addr string) bool {
 	client := &http.Client{
 		Timeout: 5 * time.Second,
@@ -236,62 +242,185 @@ func loadOpencodeAPIKeys() (map[string]string, error) {
 	return keys, nil
 }
 
+// lockAutostart serializes cron, flagship and manual autostart callers for
+// one workspace. The lock is held through readiness confirmation so a slow
+// startup cannot cause a second daemon to be spawned.
+func lockAutostart(root string) (*os.File, error) {
+	path := filepath.Join(root, ".starfleet-ai", "var", "web-autostart.lock")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func unlockAutostart(f *os.File) {
+	if f == nil {
+		return
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	_ = f.Close()
+}
+
+// webProcessForRoot finds an existing web-start process for this workspace and
+// configured port. It is intentionally independent of the PID file: that file
+// is only bookkeeping and may be stale or may not yet have been written.
+func webProcessForRoot(root, port string) int {
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		rootAbs = root
+	}
+	for _, p := range webStartProcs() {
+		if port != "" && p.Port != port {
+			continue
+		}
+		cwd, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(p.PID), "cwd"))
+		if err != nil {
+			continue
+		}
+		if samePath(procWorkspaceRoot(cwd), rootAbs) {
+			return p.PID
+		}
+	}
+	return 0
+}
+
+// webProcessBelongsToRoot verifies a specific PID against the command line
+// and exact workspace root before any lifecycle signal is sent.
+func webProcessBelongsToRoot(root string, pid int) bool {
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		rootAbs = root
+	}
+	for _, p := range webStartProcs() {
+		if p.PID != pid {
+			continue
+		}
+		cwd, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "cwd"))
+		if err != nil {
+			return false
+		}
+		return samePath(procWorkspaceRoot(cwd), rootAbs)
+	}
+	return false
+}
+
+// waitForWebServer gives a newly spawned or already-starting daemon time to
+// finish initialization. A live but not-yet-ready process is never duplicated.
+func waitForWebServer(addr string, pid int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if IsWebServerRunning(addr) {
+			return true
+		}
+		if pid > 0 && !IsPIDAlive(pid) {
+			return false
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(webStartupPoll)
+	}
+}
+
 // Autostart checks if web server is running, starts it as daemon if not.
 // Returns true if server is running (either was already running or was started).
 // Designed to be called from cron every minute.
 func Autostart(root string) (bool, error) {
+	lock, err := lockAutostart(root)
+	if err != nil {
+		return false, fmt.Errorf("lock web autostart: %w", err)
+	}
+	defer unlockAutostart(lock)
+
 	cfg, err := config.Load(root)
 	if err != nil {
 		return false, err
 	}
 	addr := cfg.Web.ListenAddr
+	_, expectedPort, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false, fmt.Errorf("invalid web listen address %q: %w", addr, err)
+	}
 	ac := DefaultAutostartConfig(root)
 
-	// Clean up any starfleetctl web processes from SAME ROOT on WRONG ports
 	if err := cleanupWrongPortProcesses(addr, root); err != nil {
 		return false, err
 	}
-
-	// Check if already running on the configured address
 	if IsWebServerRunning(addr) {
+		if pid := webProcessForRoot(root, expectedPort); pid > 0 {
+			if err := os.WriteFile(ac.PIDFile, []byte(strconv.Itoa(pid)), 0o644); err != nil {
+				return false, fmt.Errorf("write web PID file after readiness: %w", err)
+			}
+			_ = RemovePID(ac.StartingPIDFile)
+		}
 		return true, nil
 	}
 
-	// Check PID file - if process is alive but not on our port, clean up
-	if pid, err := ReadPID(ac.PIDFile); err == nil {
+	// A live process may simply still be in New()/startup. Wait for that
+	// process instead of spawning another one and racing for the same port.
+	if pid := webProcessForRoot(root, expectedPort); pid != 0 {
+		if waitForWebServer(addr, pid, webStartupTimeout) {
+			if err := os.WriteFile(ac.PIDFile, []byte(strconv.Itoa(pid)), 0o644); err != nil {
+				return false, fmt.Errorf("write web PID file after readiness: %w", err)
+			}
+			_ = RemovePID(ac.StartingPIDFile)
+			return true, nil
+		}
 		if IsPIDAlive(pid) {
-			// Process exists but not on our port - cleanupWrongPortProcesses should have handled this
-		} else {
-			// Stale PID file
-			RemovePID(ac.PIDFile)
+			return false, fmt.Errorf("web process %d is still alive but did not become ready on %s within %s; refusing to start a duplicate", pid, addr, webStartupTimeout)
 		}
 	}
 
-	// Ensure log dir exists
+	// Remove only a stale PID file. A live PID that is not one of our
+	// workspace/port processes is not ours to signal or otherwise disturb.
+	if pid, err := ReadPID(ac.PIDFile); err == nil && !IsPIDAlive(pid) {
+		_ = RemovePID(ac.PIDFile)
+	}
 	if err := EnsureLogDir(ac.LogFile); err != nil {
 		return false, err
 	}
 
-	// Start daemon
+	daemonStarted := time.Now()
 	pid, err := Daemonize(root, addr, ac.LogFile)
+	fmt.Fprintf(os.Stderr, "web autostart: daemonize preparation/spawn took %s\n", time.Since(daemonStarted))
 	if err != nil {
 		return false, fmt.Errorf("daemonize: %w", err)
 	}
-
-	// Write daemon PID to PID file
-	if err := os.WriteFile(ac.PIDFile, []byte(strconv.Itoa(pid)), 0o644); err != nil {
-		return false, err
+	// Separate startup marker lets web stop find this process before the
+	// canonical PID file is published after successful HTTP readiness.
+	if err := os.WriteFile(ac.StartingPIDFile, []byte(strconv.Itoa(pid)), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "web autostart: write startup marker: %v\n", err)
 	}
-
-	// Give it a moment to start listening
-	time.Sleep(500 * time.Millisecond)
-
-	// Verify it's now running
-	if IsWebServerRunning(addr) {
+	readyStarted := time.Now()
+	if waitForWebServer(addr, pid, webStartupTimeout) {
+		fmt.Fprintf(os.Stderr, "web autostart: pid %d became HTTP-ready after %s\n", pid, time.Since(readyStarted))
+		// Publish the PID only after the process has successfully bound and
+		// served an HTTP request. Before that, /proc process discovery is the
+		// source of truth for an in-progress startup.
+		if err := os.WriteFile(ac.PIDFile, []byte(strconv.Itoa(pid)), 0o644); err != nil {
+			return false, fmt.Errorf("write web PID file after readiness: %w", err)
+		}
+		_ = RemovePID(ac.StartingPIDFile)
 		return true, nil
 	}
-
-	return false, fmt.Errorf("server started but not listening on %s", addr)
+	if !IsPIDAlive(pid) {
+		if recorded, readErr := ReadPID(ac.PIDFile); readErr == nil && recorded == pid {
+			_ = RemovePID(ac.PIDFile)
+		}
+		if recorded, readErr := ReadPID(ac.StartingPIDFile); readErr == nil && recorded == pid {
+			_ = RemovePID(ac.StartingPIDFile)
+		}
+		return false, fmt.Errorf("web process %d exited before becoming ready on %s; inspect %s", pid, addr, ac.LogFile)
+	}
+	return false, fmt.Errorf("web process %d is still starting but did not become ready on %s within %s; inspect %s", pid, addr, webStartupTimeout, ac.LogFile)
 }
 
 // cleanupWrongPortProcesses finds and kills any starfleetctl web processes
@@ -487,19 +616,20 @@ func killWebProcOnPort(root, addr string) error {
 // Stop stops the web server daemon.
 func Stop(root string) error {
 	ac := DefaultAutostartConfig(root)
-	pid, err := ReadPID(ac.PIDFile)
-	if err != nil {
-		return err
-	}
-	// Only kill the PID if it is really a starfleetctl process — a stale PID
-	// file plus PID reuse must not take down an unrelated process.
-	if pid > 0 && util.IsStarfleetctlPID(pid) {
-		process, err := os.FindProcess(pid)
-		if err == nil {
-			process.Kill()
+	// Check both the published PID and the in-progress startup marker. Verify
+	// each PID against its command line and exact workspace before signalling.
+	for _, pidFile := range []string{ac.PIDFile, ac.StartingPIDFile} {
+		pid, err := ReadPID(pidFile)
+		if err == nil && webProcessBelongsToRoot(root, pid) {
+			if process, err := os.FindProcess(pid); err == nil {
+				_ = process.Kill()
+			}
+		}
+		if err := RemovePID(pidFile); err != nil && !os.IsNotExist(err) {
+			return err
 		}
 	}
-	return RemovePID(ac.PIDFile)
+	return nil
 }
 
 // Restart stops the web server if running, then starts it again.
