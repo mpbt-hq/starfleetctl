@@ -133,7 +133,9 @@ func(s *shipSupervisor) prepareChild(model string)(string,string,error){
  if model==""{model=s.currentModel};if model==""{model=s.opts.model};if model==""{model="nvidia/nemotron-3-ultra-550b-a55b"}
  if err:=validateModelAvailable(s.root,model);err!=nil{return "","",fmt.Errorf("model validation failed: %w",err)}
  configPath:=filepath.Join(s.root,".starfleet-ai","var","ships",fmt.Sprintf("%s.opencode.%d.%d.json",s.opts.shipID,os.Getpid(),time.Now().UnixNano()))
+ stage:=time.Now()
  path,err:=generateOpencodeConfigAt(s.root,s.opts.shipID,s.opts.launchType,s.opts.unrestricted,model,s.opts.class,configPath);if err!=nil{return "","",err}
+ fmt.Fprintf(os.Stderr,"ship startup: supervisor config generation took %s\n",time.Since(stage))
  data,err:=os.ReadFile(path);if err!=nil{_=os.Remove(path);return "","",err}
  var cfg map[string]any;if err:=json.Unmarshal(data,&cfg);err!=nil{_=os.Remove(path);return "","",err}
  effective,_:=cfg["model"].(string);if effective==""{_=os.Remove(path);return "","",errors.New("generated config has no effective model")}
@@ -143,7 +145,9 @@ func(s *shipSupervisor) startChild(model string,forceNew bool)error{
  configPath,effective,err:=s.prepareChild(model);if err!=nil{return err}
  sessionID:=""
  if !forceNew {
+  stage:=time.Now()
   sessionID,err=findLastSessionForShip(s.root,s.opts.shipID)
+  fmt.Fprintf(os.Stderr,"ship startup: session lookup took %s\n",time.Since(stage))
   if err!=nil{_=os.Remove(configPath);return fmt.Errorf("resolve existing OpenCode session: %w",err)}
  }
  if err:=s.startPreparedChild(configPath,effective,sessionID);err!=nil{_=os.Remove(configPath);return err};return nil
@@ -186,7 +190,9 @@ func(s *shipSupervisor) startPreparedChild(configPath,effective,sessionID string
 func startForegroundProcess(ttyFD int, cmd *exec.Cmd, release func() error) (*supervisedChild,error) {
  if cmd.SysProcAttr==nil { cmd.SysProcAttr=&syscall.SysProcAttr{} }
  cmd.SysProcAttr.Setpgid=true
+ stage:=time.Now()
  if err:=cmd.Start();err!=nil{return nil,err}
+ fmt.Fprintf(os.Stderr,"ship startup: OpenCode process exec took %s\n",time.Since(stage))
  pid:=cmd.Process.Pid
  if err:=unix.IoctlSetPointerInt(ttyFD,unix.TIOCSPGRP,pid);err!=nil{
   _=unix.Kill(-pid,unix.SIGKILL);_=cmd.Wait()
@@ -200,17 +206,21 @@ func startForegroundProcess(ttyFD int, cmd *exec.Cmd, release func() error) (*su
 
 func(s *shipSupervisor) waitReady(timeout time.Duration)error{
  if s.child==nil{return errors.New("no OpenCode child")}
+ started:=time.Now()
+ probeStarted:=time.Now()
+ bus,err:=comms.New(s.root)
+ fmt.Fprintf(os.Stderr,"ship startup: readiness bus initialization took %s\n",time.Since(probeStarted))
+ if err!=nil{return fmt.Errorf("initialize comms readiness probe: %w",err)}
  pid:=s.child.pid;timer:=time.NewTimer(timeout);defer timer.Stop();tick:=time.NewTicker(100*time.Millisecond);defer tick.Stop()
  for {select{
- case err:=<-s.child.done:s.finishExitedChild();if err==nil{return errors.New("OpenCode exited before plugin readiness")};return fmt.Errorf("OpenCode exited before plugin readiness: %w",err)
+ case err:=<-s.child.done:s.finishExitedChild();if err==nil{return errors.New("OpenCode exited before plugin readiness")};return fmt.Errorf("OpenCode exited before plugin readiness after %s: %w",time.Since(started),err)
  case sig:=<-s.signals:s.shutdown=true;_=s.stopChildGrace(supervisorShutdownGrace);return fmt.Errorf("interrupted by %s",sig)
- case <-timer.C:return fmt.Errorf("timed out waiting for plugin/model readiness for pid %d",pid)
+ case <-timer.C:return fmt.Errorf("timed out after %s waiting for plugin/model readiness for pid %d",time.Since(started),pid)
  case <-tick.C:
-  bus,err:=comms.New(s.root);if err!=nil{continue}
   for _,rec:=range bus.AllStatusRecords(){
    if !supervisorStatusReady(rec,s.child,s.currentModel){continue}
    s.currentSessionID=rec.RuntimeSessionID
-   fmt.Fprintf(os.Stderr,"ship-supervisor: ready pid=%d plugin=%s model=%s session=%s\n",pid,rec.PluginVersion,s.currentModel,s.currentSessionID)
+   fmt.Fprintf(os.Stderr,"ship-supervisor: ready pid=%d plugin=%s model=%s session=%s after %s\n",pid,rec.PluginVersion,s.currentModel,s.currentSessionID,time.Since(started))
    return nil
   }
  }}
