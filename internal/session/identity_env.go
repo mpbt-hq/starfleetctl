@@ -9,7 +9,7 @@ import "strings"
 // keys removed and replaced by the identity explicitly assigned to that child.
 // Unrelated STARFLEET_* settings (notably STARFLEET_BUS_DIR) are preserved.
 // STARFLEET_START_ID is replaced separately with the child launch ID.
-func shipProcessEnv(base []string, shipID, role, target, launchType, class string) []string {
+func shipProcessEnv(base []string, shipID, role, target, launchType, class, startID string) []string {
 	env := make([]string, 0, len(base)+5)
 	for _, kv := range base {
 		switch {
@@ -27,6 +27,7 @@ func shipProcessEnv(base []string, shipID, role, target, launchType, class strin
 		"STARFLEET_SHIP_ID="+shipID,
 		"STARFLEET_ROLE="+role,
 		"STARFLEET_LAUNCH_TYPE="+launchType,
+		"STARFLEET_START_ID="+startID,
 	)
 	if target != "" {
 		env = append(env, "STARFLEET_TARGET="+target)
