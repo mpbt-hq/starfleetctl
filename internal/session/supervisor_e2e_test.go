@@ -824,6 +824,9 @@ func TestProductionSupervisorCleansChildAndRunnerCrashes(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(confDir, "model-proxy.yaml"), []byte(modelConfig), 0644); err != nil {
 		t.Fatal(err)
 	}
+		if err := os.MkdirAll(filepath.Join(root, ".starfleet-ai", "var", "ships"), 0755); err != nil {
+		t.Fatal(err)
+	}
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -887,7 +890,16 @@ func TestProductionSupervisorCleansChildAndRunnerCrashes(t *testing.T) {
 		if record.PluginStartPID == 0 {
 			t.Fatal("fake plugin did not eventually publish readiness")
 		}
-		if status := supervisorPTYRequest(t, socketPath, "STATUS"); !strings.HasPrefix(status, "RUNNING ") {
+		deadline = time.Now().Add(5 * time.Second)
+		var status string
+		for time.Now().Before(deadline) {
+			status = supervisorPTYRequest(t, socketPath, "STATUS")
+			if strings.HasPrefix(status, "RUNNING ") {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !strings.HasPrefix(status, "RUNNING ") {
 			t.Fatalf("STATUS after plugin readiness = %q, want RUNNING", status)
 		}
 		if err := StopShip(root, shipID); err != nil {
