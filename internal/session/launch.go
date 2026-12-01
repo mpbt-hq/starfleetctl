@@ -878,6 +878,18 @@ func cleanupOpencodeConfigFiles(root, shipID string) {
 }
 
 func generateOpencodeConfigAt(root, shipID, launchType string, unrestricted bool, model, class, configPath string) (string, error) {
+	mpCfg, loadErr := modelproxy.Load(root)
+	if loadErr != nil {
+		mpCfg = nil
+	}
+	var catalog *modelproxy.ProviderCatalog
+	if mpCfg != nil {
+		catalog = mpCfg.LoadProviderCatalog()
+	}
+	return generateOpencodeConfigAtWithCatalog(root, shipID, launchType, unrestricted, model, class, configPath, mpCfg, catalog)
+}
+
+func generateOpencodeConfigAtWithCatalog(root, shipID, launchType string, unrestricted bool, model, class, configPath string, mpCfg *modelproxy.Config, catalog *modelproxy.ProviderCatalog) (string, error) {
 	// Load starfleetctl config for provider_mode setting
 	cfg, err := config.Load(root)
 	if err != nil {
@@ -900,19 +912,21 @@ func generateOpencodeConfigAt(root, shipID, launchType string, unrestricted bool
 	// The per-ship apiKey (ShipKey) lets the proxy attribute requests to
 	// this ship.
 	providerConfigStarted := time.Now()
-	proxyProviders := modelproxy.ProviderConfigs(root, shipID)
-	fmt.Fprintf(os.Stderr, "ship startup: provider model metadata discovery for %s took %s\n", shipID, time.Since(providerConfigStarted))
+	var proxyProviders map[string]any
+	if mpCfg != nil {
+		proxyProviders = mpCfg.ProviderConfigsFromCatalog(shipID, catalog)
+	}
+	fmt.Fprintf(os.Stderr, "ship startup: provider config assembly for %s took %s\n", shipID, time.Since(providerConfigStarted))
 
 	// Resolve the model to include the correct provider prefix if served by
 	// a model-proxy provider. This ensures opencode can resolve the model
 	// without falling back to last-used-model.
 	effectiveModel := model
 	if proxyProviders != nil && model != "" {
-		mpCfg, err := modelproxy.Load(root)
-		if err == nil {
-			provider := mpCfg.FindProviderForModel(model)
+		if mpCfg != nil {
+			provider, _ := mpCfg.FindProviderForModelInCatalog(model, catalog)
 			if provider != "" {
-				// Check if model already has a provider prefix
+				// Check if model already has a provider prefix.
 				if i := strings.IndexByte(model, '/'); i < 0 || model[:i] != provider {
 					effectiveModel = provider + "/" + model
 				}
@@ -1343,62 +1357,38 @@ func validateModelAvailable(root, model string) error {
 	if model == "" {
 		return nil // will use default
 	}
-	// Load model-proxy config
 	mpCfg, err := modelproxy.Load(root)
 	if err != nil {
 		return fmt.Errorf("model-proxy config: %w", err)
 	}
-	// Find which provider serves this model
-	provider := mpCfg.FindProviderForModel(model)
+	catalogStarted := time.Now()
+	catalog := mpCfg.LoadProviderCatalog()
+	fmt.Fprintf(os.Stderr, "ship startup: provider model catalog discovery took %s\n", time.Since(catalogStarted))
+	return validateModelAvailableWithCatalog(mpCfg, catalog, model)
+}
+
+func validateModelAvailableWithCatalog(mpCfg *modelproxy.Config, catalog *modelproxy.ProviderCatalog, model string) error {
+	if model == "" {
+		return nil
+	}
+	provider, available := mpCfg.FindProviderForModelInCatalog(model, catalog)
 	if provider == "" {
 		return fmt.Errorf("model %q not served by any configured model-proxy provider — opencode will fall back to default", model)
 	}
-	// Verify the model is actually available from that provider
-	cfg := modelproxy.Config{ListenAddr: mpCfg.ListenAddr, Providers: mpCfg.Providers, Strategies: mpCfg.Strategies}
-	if mpCfg.ListenAddr == "" {
-		cfg.ListenAddr = "127.0.0.1:8443"
-	}
-	// Find the provider struct
-	var prov *modelproxy.Provider
-	for i := range mpCfg.Providers {
-		if mpCfg.Providers[i].ID == provider {
-			prov = &mpCfg.Providers[i]
-			break
-		}
-	}
-	if prov == nil {
-		return fmt.Errorf("provider %q not found in model-proxy config", provider)
-	}
-	available := cfg.ModelListFor(*prov)
 	if available == nil {
 		return fmt.Errorf("could not query models from provider %q", provider)
 	}
-	// Check if model is in the list (model may have provider/ prefix)
 	baseModel := model
 	if i := strings.IndexByte(model, '/'); i >= 0 {
 		baseModel = model[i+1:]
 	}
-	for _, m := range available {
-		if m == model || m == baseModel {
-			return nil // model is available
-		}
-	}
-	// If model not found in available list, check if it's a meta-model strategy
-	// (virtual provider strategy IDs are valid model names even if not in the
-	// provider's upstream catalog)
-	// Check both by Type and by ID since the virtual provider has id="meta-model"
-	if prov.Type == "meta-model" || prov.ID == "meta-model" {
-		for _, s := range cfg.Strategies {
-			if s.ID == model || s.ID == baseModel {
-				return nil // meta-model strategy is valid
-			}
+	for _, inf := range available {
+		if inf.ID == model || inf.ID == baseModel {
+			return nil
 		}
 	}
 	return fmt.Errorf("model %q not found in provider %q (available: %d models) — opencode will fall back to default", model, provider, len(available))
 }
-
-// findLastSessionForShip looks up the most recent opencode session for the given
-// ship name (by title). Returns the session ID if found, empty string otherwise.
 func findLastSessionForShip(root, shipName string) (string, error) {
 	sessions, err := ocsessions.List(ocsessions.ListOpts{
 		Title: shipName,

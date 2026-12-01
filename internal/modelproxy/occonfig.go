@@ -4,13 +4,16 @@
 package modelproxy
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -98,8 +101,14 @@ func (c *Config) modelInfoFor(prov Provider) []ModelInfo {
 			}
 			if decodeErr := jsonDecode(resp, &out); decodeErr == nil {
 				return out.Data
+			} else if errors.Is(decodeErr, context.DeadlineExceeded) {
+				return nil
 			}
 		}
+	} else if errors.Is(err, context.DeadlineExceeded) {
+		// The proxy has already had time to query this same upstream. A direct
+		// fallback would duplicate that slow request and extend startup again.
+		return nil
 	}
 	raw, ferr := fetchModelInfo(prov)
 	if ferr != nil {
@@ -172,8 +181,12 @@ func (c *Config) ModelListFor(prov Provider) []string {
 				}
 				sort.Strings(ids)
 				return ids
+			} else if errors.Is(decodeErr, context.DeadlineExceeded) {
+				return nil
 			}
 		}
+	} else if errors.Is(err, context.DeadlineExceeded) {
+		return nil
 	}
 	// Fallback: direct upstream query (no local proxy running).
 	ids, ferr := fetchModels(prov)
@@ -195,17 +208,23 @@ func (c *Config) ModelListFor(prov Provider) []string {
 // BaseURL and APIKey (bypassing the local proxy).
 func ProviderConfigs(root, shipID string) map[string]any {
 	cfg, err := Load(root)
-	if err != nil {
+	if err != nil || len(cfg.Providers) == 0 {
 		return nil
 	}
-	if len(cfg.Providers) == 0 {
+	return cfg.ProviderConfigsFromCatalog(shipID, cfg.LoadProviderCatalog())
+}
+
+// ProviderConfigsFromCatalog builds the per-ship OpenCode provider map from an
+// existing snapshot; it performs no network requests.
+func (c *Config) ProviderConfigsFromCatalog(shipID string, catalog *ProviderCatalog) map[string]any {
+	if len(c.Providers) == 0 {
 		return nil
 	}
-	base := cfg.proxyBaseURL()
+	base := c.proxyBaseURL()
 	key := ShipKey(shipID)
 	out := map[string]any{}
-	for _, prov := range cfg.Providers {
-		// For direct providers, use upstream endpoint and key directly
+	for i, prov := range c.Providers {
+		// For direct providers, use upstream endpoint and key directly.
 		var entryBaseURL, entryAPIKey string
 		if prov.Direct {
 			entryBaseURL = prov.BaseURL
@@ -222,17 +241,15 @@ func ProviderConfigs(root, shipID string) map[string]any {
 				"apiKey":  entryAPIKey,
 			},
 		}
-		// Model info: for direct providers, we could query upstream directly,
-		// but the proxy's /models endpoint also proxies the catalog. We use
-		// the existing modelInfoFor which tries proxy first then falls back to
-		// direct upstream query.
-		if infos := cfg.modelInfoFor(prov); len(infos) > 0 {
-			mm := map[string]any{}
-			forced := prov.forcedModelCaps()
-			for _, inf := range infos {
-				mm[inf.ID] = modelEntryFor(inf, forced)
+		if catalog != nil && i < len(catalog.infos) {
+			if infos := catalog.infos[i]; len(infos) > 0 {
+				mm := map[string]any{}
+				forced := prov.forcedModelCaps()
+				for _, inf := range infos {
+					mm[inf.ID] = modelEntryFor(inf, forced)
+				}
+				entry["models"] = mm
 			}
-			entry["models"] = mm
 		}
 		out[prov.ID] = entry
 	}
@@ -410,22 +427,61 @@ func checkModels(root string) error {
 
 // FindProviderForModel returns the provider ID that serves the given model,
 // or "" if not found. It checks all configured providers.
-func (c *Config) FindProviderForModel(model string) string {
-	for _, prov := range c.Providers {
-		available := c.ModelListFor(prov)
-		if available == nil {
-			continue
+// ProviderCatalog is one bounded, parallel snapshot of every configured
+// provider's model metadata. Keep it scoped to one startup operation so
+// validation and config generation share exactly the same discovery results.
+type ProviderCatalog struct {
+	infos [][]ModelInfo
+}
+
+const maxConcurrentProviderCatalogRequests = 8
+
+// LoadProviderCatalog queries independent provider catalogs concurrently while
+// preserving configuration order in the returned snapshot.
+func (c *Config) LoadProviderCatalog() *ProviderCatalog {
+	catalog := &ProviderCatalog{infos: make([][]ModelInfo, len(c.Providers))}
+	sem := make(chan struct{}, maxConcurrentProviderCatalogRequests)
+	var wg sync.WaitGroup
+	for i := range c.Providers {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			catalog.infos[index] = c.modelInfoFor(c.Providers[index])
+		}(i)
+	}
+	wg.Wait()
+	return catalog
+}
+
+// FindProviderForModelInCatalog returns the first configured provider that
+// serves model, along with that provider's already-discovered model metadata.
+func (c *Config) FindProviderForModelInCatalog(model string, catalog *ProviderCatalog) (string, []ModelInfo) {
+	if model == "" || catalog == nil {
+		return "", nil
+	}
+	baseModel := model
+	if i := strings.IndexByte(model, '/'); i >= 0 {
+		baseModel = model[i+1:]
+	}
+	for i, prov := range c.Providers {
+		if i >= len(catalog.infos) {
+			break
 		}
-		// Check with and without provider prefix
-		baseModel := model
-		if i := strings.IndexByte(model, '/'); i >= 0 {
-			baseModel = model[i+1:]
-		}
-		for _, m := range available {
-			if m == model || m == baseModel {
-				return prov.ID
+		infos := catalog.infos[i]
+		for _, inf := range infos {
+			if inf.ID == model || inf.ID == baseModel {
+				return prov.ID, infos
 			}
 		}
 	}
-	return ""
+	return "", nil
+}
+
+// FindProviderForModel returns the provider ID that serves the given model,
+// or "" if not found. Independent provider lookups run concurrently.
+func (c *Config) FindProviderForModel(model string) string {
+	provider, _ := c.FindProviderForModelInCatalog(model, c.LoadProviderCatalog())
+	return provider
 }

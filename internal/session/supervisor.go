@@ -20,6 +20,7 @@ import (
  "time"
 
  "github.com/metux/starfleetctl/internal/comms"
+ "github.com/metux/starfleetctl/internal/modelproxy"
  "golang.org/x/sys/unix"
 )
 
@@ -131,10 +132,14 @@ func(s *shipSupervisor) childDone()<-chan error{if s.child==nil{return nil};retu
 
 func(s *shipSupervisor) prepareChild(model string)(string,string,error){
  if model==""{model=s.currentModel};if model==""{model=s.opts.model};if model==""{model="nvidia/nemotron-3-ultra-550b-a55b"}
- if err:=validateModelAvailable(s.root,model);err!=nil{return "","",fmt.Errorf("model validation failed: %w",err)}
+ mpCfg,err:=modelproxy.Load(s.root);if err!=nil{return "","",fmt.Errorf("model-proxy config: %w",err)}
+ catalogStarted:=time.Now()
+ catalog:=mpCfg.LoadProviderCatalog()
+ fmt.Fprintf(os.Stderr,"ship startup: provider model catalog discovery took %s\n",time.Since(catalogStarted))
+ if err:=validateModelAvailableWithCatalog(mpCfg,catalog,model);err!=nil{return "","",fmt.Errorf("model validation failed: %w",err)}
  configPath:=filepath.Join(s.root,".starfleet-ai","var","ships",fmt.Sprintf("%s.opencode.%d.%d.json",s.opts.shipID,os.Getpid(),time.Now().UnixNano()))
  stage:=time.Now()
- path,err:=generateOpencodeConfigAt(s.root,s.opts.shipID,s.opts.launchType,s.opts.unrestricted,model,s.opts.class,configPath);if err!=nil{return "","",err}
+ path,err:=generateOpencodeConfigAtWithCatalog(s.root,s.opts.shipID,s.opts.launchType,s.opts.unrestricted,model,s.opts.class,configPath,mpCfg,catalog);if err!=nil{return "","",err}
  fmt.Fprintf(os.Stderr,"ship startup: supervisor config generation took %s\n",time.Since(stage))
  data,err:=os.ReadFile(path);if err!=nil{_=os.Remove(path);return "","",err}
  var cfg map[string]any;if err:=json.Unmarshal(data,&cfg);err!=nil{_=os.Remove(path);return "","",err}
