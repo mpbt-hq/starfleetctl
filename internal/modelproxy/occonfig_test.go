@@ -75,6 +75,11 @@ func TestLoadProviderCatalogRunsLookupsConcurrentlyAndReusesSnapshot(t *testing.
 			t.Errorf("provider config %q missing", id)
 		}
 	}
+	select {
+	case provider := <-arrived:
+		t.Fatalf("building provider configs repeated catalog lookup for %q", provider)
+	default:
+	}
 }
 
 func TestFindProviderForModelInCatalogHandlesProviderPrefix(t *testing.T) {
