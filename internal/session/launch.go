@@ -549,6 +549,18 @@ type LaunchShipOpts struct {
 	ForceNew     bool     // if true, start a fresh session instead of resuming the last one
 }
 
+func transferShipReservationToRunner(root, shipID string, reservationPID int) (bool, error) {
+	data, err := os.ReadFile(PidPath(root, shipID))
+	if err != nil {
+		return false, fmt.Errorf("read spawned runner PID: %w", err)
+	}
+	runnerPID, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || runnerPID <= 0 {
+		return false, fmt.Errorf("invalid spawned runner PID %q", strings.TrimSpace(string(data)))
+	}
+	return shipnames.New(root).TransferReservationPID(shipID, reservationPID, runnerPID)
+}
+
 // LaunchShip starts a detached opencode control-agent ship and returns its
 // assigned ship ID. It is the in-process core of `session ship-run`, also used
 // by the web console's "new ship" action. The terminal survives the caller's
@@ -566,8 +578,9 @@ func LaunchShip(root string, o LaunchShipOpts) (string, error) {
 		launchType = "background"
 	}
 
-	// Resolve / reserve the ship name. The caller may pass an already
-	// allocated name (reserved elsewhere); otherwise assign the next free one.
+	// AssignName/Reserve initially records this process as the reservation
+	// owner. Once the detached runner exists, transfer the lease to that PID.
+	reservationPID := os.Getpid()
 	shipReg := shipnames.New(root)
 	if name == "" {
 		assigned, err := shipReg.AssignName()
@@ -672,6 +685,11 @@ func LaunchShip(root string, o LaunchShipOpts) (string, error) {
 		if err := spawnSessionAt(root, vars, logPath); err != nil {
 			return "", err
 		}
+		if transferred, err := transferShipReservationToRunner(root, name, reservationPID); err != nil {
+			fmt.Fprintf(os.Stderr, "ship startup: transfer reservation for %s: %v\n", name, err)
+		} else if !transferred {
+			fmt.Fprintf(os.Stderr, "ship startup: reservation for %s changed before runner PID handoff; leaving it untouched\n", name)
+		}
 		return name, nil
 	}
 
@@ -693,6 +711,11 @@ func LaunchShip(root string, o LaunchShipOpts) (string, error) {
 	}
 	if vars.Provider=="" { vars.Provider=providerFromModel(effectiveModel) }
 	if err:=spawnSessionAt(root,vars,logPath);err!=nil{return "",err}
+	if transferred, err := transferShipReservationToRunner(root, name, reservationPID); err != nil {
+		fmt.Fprintf(os.Stderr, "ship startup: transfer reservation for %s: %v\n", name, err)
+	} else if !transferred {
+		fmt.Fprintf(os.Stderr, "ship startup: reservation for %s changed before runner PID handoff; leaving it untouched\n", name)
+	}
 	readyStarted := time.Now()
 	if err:=waitForSupervisorSocket(root,name,supervisorReadyTimeout);err!=nil{return "",fmt.Errorf("ship %s did not become ready after %s: %w",name,time.Since(readyStarted),err)}
 	fmt.Fprintf(os.Stderr, "ship startup: %s supervisor socket ready after %s\n", name, time.Since(readyStarted))
