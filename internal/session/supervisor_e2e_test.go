@@ -52,6 +52,9 @@ func TestFakeOpenCodeProcessHelper(t *testing.T) {
 	if model == "fail-model" {
 		return
 	}
+	if delayMS, err := strconv.Atoi(os.Getenv("STARFLEET_TEST_STARTUP_DELAY_MS")); err == nil && delayMS > 0 {
+		time.Sleep(time.Duration(delayMS) * time.Millisecond)
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	// Publish readiness only after the descendant PID record is durable.
 	// Tests use the readiness event as the synchronization point before
@@ -112,13 +115,17 @@ func TestProductionSupervisorTermctlHelper(t *testing.T) {
 		t.Fatal("production CLI and fake OpenCode bin directory must be set")
 	}
 	pipePath := PipePath(root, shipID)
+	launchModel := os.Getenv("STARFLEET_TEST_LAUNCH_MODEL")
+	if launchModel == "" {
+		launchModel = "test-model"
+	}
 	shellCmd := "cd " + shellQuote(root) +
 		"; export MPBT_WORKSPACE_ROOT=" + shellQuote(root) +
 		"; export STARFLEET_SHIP_ID=" + shellQuote(shipID) +
 		"; export STARFLEET_TEST_FAKE_OPENCODE=1" +
 		"; export PATH=" + shellQuote(binDir) + ":\"$PATH\"" +
 		"; exec " + shellQuote(cliBinary) +
-		" ship-supervisor " + shellQuote(shipID) + " test-model terminal Enterprise '' false true" +
+		" ship-supervisor " + shellQuote(shipID) + " " + shellQuote(launchModel) + " terminal Enterprise '' false true" +
 		" 2>" + shellQuote(filepath.Join(root, ".starfleet-ai", "var", "ships", shipID+".supervisor.stderr.log"))
 	if code := RunTermctl(root, []string{shipID, pipePath, shellCmd}); code != 0 {
 		t.Fatalf("RunTermctl returned %d", code)
@@ -709,12 +716,18 @@ type productionTermctlTestRun struct {
 }
 
 func startProductionTermctlTestRun(t *testing.T, root, shipID, self, cliBinary, binDir string) *productionTermctlTestRun {
+	return startProductionTermctlTestRunWithStartupDelay(t, root, shipID, self, cliBinary, binDir, "test-model", 0)
+}
+
+func startProductionTermctlTestRunWithStartupDelay(t *testing.T, root, shipID, self, cliBinary, binDir, model string, delay time.Duration) *productionTermctlTestRun {
 	t.Helper()
 	cmd := exec.Command(self, "-test.run=^TestProductionSupervisorTermctlHelper$")
 	cmd.Env = append(os.Environ(),
 		"STARFLEET_TEST_TERMCTL_PRODUCTION=1",
 		"STARFLEET_TEST_SHIP_ID="+shipID,
 		"STARFLEET_TEST_FAKE_OPENCODE=1",
+		"STARFLEET_TEST_LAUNCH_MODEL="+model,
+		"STARFLEET_TEST_STARTUP_DELAY_MS="+strconv.Itoa(int(delay/time.Millisecond)),
 		"STARFLEET_TEST_CLI_BINARY="+cliBinary,
 		"STARFLEET_TEST_OPENCODE_BIN_DIR="+binDir,
 		"MPBT_WORKSPACE_ROOT="+root,
@@ -802,6 +815,11 @@ func TestProductionSupervisorCleansChildAndRunnerCrashes(t *testing.T) {
       models:
         - id: upstream-test-model
           provider: test-upstream
+    - id: slow-model
+      strategy: single
+      models:
+        - id: upstream-slow-model
+          provider: test-upstream
 `
 	if err := os.WriteFile(filepath.Join(confDir, "model-proxy.yaml"), []byte(modelConfig), 0644); err != nil {
 		t.Fatal(err)
@@ -829,6 +847,55 @@ func TestProductionSupervisorCleansChildAndRunnerCrashes(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte(wrapper), 0755); err != nil {
 		t.Fatal(err)
 	}
+
+	t.Run("control socket is available before plugin readiness", func(t *testing.T) {
+		shipID := "TestEarlyControlSocket"
+		run := startProductionTermctlTestRunWithStartupDelay(t, root, shipID, self, cliBinary, binDir, "slow-model", 2000*time.Millisecond)
+		stopped := false
+		defer func() {
+			if !stopped {
+				_ = StopShip(root, shipID)
+				waitProductionTermctlExit(t, run, "early-control-socket test cleanup")
+			}
+		}()
+
+		socketPath := SocketPath(root, shipID)
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if info, err := os.Stat(socketPath); err == nil && info.Mode()&os.ModeSocket != 0 {
+				break
+			}
+			select {
+			case <-run.done:
+				t.Fatalf("termctl/supervisor exited before publishing control socket: %v", run.waitErr)
+			default:
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if info, err := os.Stat(socketPath); err != nil || info.Mode()&os.ModeSocket == 0 {
+			t.Fatalf("control socket was not published before plugin readiness: info=%v err=%v", info, err)
+		}
+		status := supervisorPTYRequest(t, socketPath, "STATUS")
+		if !strings.HasPrefix(status, "PREPARING") && !strings.HasPrefix(status, "STARTING ") {
+			t.Fatalf("STATUS before plugin readiness = %q, want PREPARING or STARTING", status)
+		}
+		if response := supervisorPTYRequest(t, socketPath, "RESTART"); !strings.HasPrefix(response, "ERROR ship is still starting") {
+			t.Fatalf("RESTART before plugin readiness = %q, want a startup-in-progress error", response)
+		}
+
+		record := waitProductionTermctlChild(t, root, shipID, run)
+		if record.PluginStartPID == 0 {
+			t.Fatal("fake plugin did not eventually publish readiness")
+		}
+		if status := supervisorPTYRequest(t, socketPath, "STATUS"); !strings.HasPrefix(status, "RUNNING ") {
+			t.Fatalf("STATUS after plugin readiness = %q, want RUNNING", status)
+		}
+		if err := StopShip(root, shipID); err != nil {
+			t.Fatalf("stop early-control-socket ship: %v", err)
+		}
+		waitProductionTermctlExit(t, run, "early-control-socket test")
+		stopped = true
+	})
 
 	t.Run("OpenCode child crash cleans its descendants", func(t *testing.T) {
 		shipID := "TestChildCrash"

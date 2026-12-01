@@ -84,47 +84,112 @@ func RunShipExec(args []string) int {
 }
 
 func (s *shipSupervisor) run() error {
- defer s.removeCurrentConfig()
- s.runnerPGID,_=unix.Getpgid(0)
- sid,sidErr:=unix.Getsid(0)
- if sidErr!=nil || s.runnerPGID!=os.Getpid() || sid!=os.Getpid() {
-  return fmt.Errorf("runner must be PTY session/process-group leader (pid=%d pgid=%d sid=%d err=%v)",os.Getpid(),s.runnerPGID,sid,sidErr)
- }
- if _,err:=unix.IoctlGetInt(s.ttyFD,unix.TIOCGPGRP); err!=nil { return fmt.Errorf("stdin is not a controlling PTY: %w",err) }
- initialTermios,termErr:=unix.IoctlGetTermios(s.ttyFD,unix.TCGETS)
- if termErr!=nil{return fmt.Errorf("read initial PTY termios: %w",termErr)}
- s.initialTermios=initialTermios
- signal.Ignore(syscall.SIGTTOU)
- signal.Notify(s.signals,syscall.SIGTERM,syscall.SIGHUP,syscall.SIGINT)
- defer signal.Stop(s.signals)
- if err:=s.startChild(s.opts.model,s.opts.forceNew); err!=nil { return err }
- if err:=s.waitReady(supervisorReadyTimeout); err!=nil { _=s.stopChild(); return fmt.Errorf("initial OpenCode readiness failed: %w",err) }
- s.opts.forceNew=false
- socketPath:=SocketPath(s.root,s.opts.shipID)
- if err:=os.MkdirAll(filepath.Dir(socketPath),0755); err!=nil { _=s.stopChild(); return err }
- _=os.Remove(socketPath)
- listener,err:=net.Listen("unix",socketPath); if err!=nil { _=s.stopChild(); return err }
- defer func(){ _=listener.Close(); _=os.Remove(socketPath) }()
- requests:=make(chan net.Conn,1)
- go func(){ for { c,e:=listener.Accept(); if e!=nil{return}; requests<-c } }()
- for {
-  select {
-  case sig:=<-s.signals:
-   fmt.Fprintf(os.Stderr,"ship-supervisor: received %s; stopping child group %d\n",sig,s.childPID())
-   _=s.stopChildGrace(supervisorShutdownGrace); return nil
-  case childErr:=<-s.childDone():
-   s.finishExitedChild()
-   if processExitedBySignal(childErr,syscall.SIGINT) {
-    // The terminal sends Ctrl-C to the foreground child process group, not
-    // this background supervisor. Keep the PTY owner and control socket
-    // alive with the runner foreground so STATUS/RESTART/STOP remain usable.
-    fmt.Fprintln(os.Stderr,"ship-supervisor: OpenCode interrupted; supervisor remains available")
-    continue
-   }
-   if childErr!=nil { return fmt.Errorf("OpenCode exited: %w",childErr) }; return nil
-  case c:=<-requests: s.handleControl(c); if s.shutdown { return nil }
-  }
- }
+	defer s.removeCurrentConfig()
+	s.runnerPGID, _ = unix.Getpgid(0)
+	sid, sidErr := unix.Getsid(0)
+	if sidErr != nil || s.runnerPGID != os.Getpid() || sid != os.Getpid() {
+		return fmt.Errorf("runner must be PTY session/process-group leader (pid=%d pgid=%d sid=%d err=%v)", os.Getpid(), s.runnerPGID, sid, sidErr)
+	}
+	if _, err := unix.IoctlGetInt(s.ttyFD, unix.TIOCGPGRP); err != nil {
+		return fmt.Errorf("stdin is not a controlling PTY: %w", err)
+	}
+	initialTermios, termErr := unix.IoctlGetTermios(s.ttyFD, unix.TCGETS)
+	if termErr != nil {
+		return fmt.Errorf("read initial PTY termios: %w", termErr)
+	}
+	s.initialTermios = initialTermios
+	signal.Ignore(syscall.SIGTTOU)
+	signal.Notify(s.signals, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT)
+	defer signal.Stop(s.signals)
+
+	// Publish the control socket before model catalog discovery/configuration.
+	// Launch callers can return immediately while the supervisor prepares and
+	// starts OpenCode; STATUS reports PREPARING until that stage completes.
+	socketPath := SocketPath(s.root, s.opts.shipID)
+	if err := os.MkdirAll(filepath.Dir(socketPath), 0755); err != nil {
+		return err
+	}
+	_ = os.Remove(socketPath)
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = listener.Close()
+		_ = os.Remove(socketPath)
+	}()
+
+	requests := make(chan net.Conn, 1)
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			requests <- conn
+		}
+	}()
+
+	startup := make(chan error, 1)
+	go func() {
+		startup <- s.startChild(s.opts.model, s.opts.forceNew)
+	}()
+	startupCh := (<-chan error)(startup)
+	var readiness chan error
+	ready := false
+	startupComplete := false
+	var signalCh <-chan os.Signal
+	var childDoneCh <-chan error
+	for {
+		if ready {
+			signalCh = s.signals
+			childDoneCh = s.childDone()
+		} else {
+			// startChild/waitReady own startup-time signal and child-exit
+			// handling. Do not race their access to the child process state.
+			signalCh = nil
+			childDoneCh = nil
+		}
+		select {
+		case startupErr := <-startupCh:
+			startupCh = nil
+			if startupErr != nil {
+				return fmt.Errorf("initial OpenCode child startup failed: %w", startupErr)
+			}
+			startupComplete = true
+			readiness = make(chan error, 1)
+			go func() {
+				readiness <- s.waitReady(supervisorReadyTimeout)
+			}()
+		case readyErr := <-readiness:
+			readiness = nil
+			if readyErr != nil {
+				_ = s.stopChild()
+				return fmt.Errorf("initial OpenCode readiness failed: %w", readyErr)
+			}
+			ready = true
+			s.opts.forceNew = false
+		case sig := <-signalCh:
+			fmt.Fprintf(os.Stderr, "ship-supervisor: received %s; stopping child group %d\n", sig, s.childPID())
+			_ = s.stopChildGrace(supervisorShutdownGrace)
+			return nil
+		case childErr := <-childDoneCh:
+			s.finishExitedChild()
+			if processExitedBySignal(childErr, syscall.SIGINT) {
+				fmt.Fprintln(os.Stderr, "ship-supervisor: OpenCode interrupted; supervisor remains available")
+				continue
+			}
+			if childErr != nil {
+				return fmt.Errorf("OpenCode exited: %w", childErr)
+			}
+			return nil
+		case conn := <-requests:
+			s.handleControl(conn, startupComplete, ready)
+			if s.shutdown {
+				return nil
+			}
+		}
+	}
 }
 func(s *shipSupervisor) childPID()int{if s.child==nil{return 0};return s.child.pid}
 func(s *shipSupervisor) childDone()<-chan error{if s.child==nil{return nil};return s.child.done}
@@ -272,20 +337,55 @@ func(s *shipSupervisor)finishExitedChild(){
  if s.child==nil{s.removeCurrentConfig();return};pgid:=s.child.pid;terminateProcessGroup(pgid,supervisorShutdownGrace);s.child=nil;s.removeCurrentConfig()
  if err:=s.restoreForeground();err!=nil{fmt.Fprintln(os.Stderr,"ship-supervisor:",err)}
 }
-func(s *shipSupervisor)handleControl(conn net.Conn){
- defer conn.Close();_=conn.SetReadDeadline(time.Now().Add(5*time.Second));_=conn.SetWriteDeadline(time.Now().Add(supervisorReadyTimeout+10*time.Second))
- reader:=bufio.NewReaderSize(conn,supervisorControlLimit);line,err:=reader.ReadSlice('\n')
- if err!=nil{_,_=fmt.Fprintf(conn,"ERROR invalid request: %v\n",err);return}
- if len(line)>supervisorControlLimit{_,_=io.WriteString(conn,"ERROR request too large\n");return}
- fields:=strings.Fields(string(line));if len(fields)==0{_,_=io.WriteString(conn,"ERROR empty request\n");return}
- switch strings.ToUpper(fields[0]){
- case "STATUS":if s.child==nil{_,_=io.WriteString(conn,"STOPPED\n")}else{_,_=fmt.Fprintf(conn,"RUNNING pid=%d model=%s\n",s.child.pid,s.currentModel)}
- case "RESTART":
-  model:="";for _,f:=range fields[1:]{if strings.HasPrefix(f,"model="){model=strings.TrimPrefix(f,"model=")}}
-  if err:=s.restart(model);err!=nil{_,_=fmt.Fprintf(conn,"ERROR %s\n",strings.ReplaceAll(err.Error(),"\n"," "));return}
-  _,_=fmt.Fprintf(conn,"OK model=%s pid=%d\n",s.currentModel,s.childPID())
- default:_,_=io.WriteString(conn,"ERROR unsupported command\n")
- }
+func (s *shipSupervisor) handleControl(conn net.Conn, startupComplete, ready bool) {
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_ = conn.SetWriteDeadline(time.Now().Add(supervisorReadyTimeout + 10*time.Second))
+	reader := bufio.NewReaderSize(conn, supervisorControlLimit)
+	line, err := reader.ReadSlice('\n')
+	if err != nil {
+		_, _ = fmt.Fprintf(conn, "ERROR invalid request: %v\n", err)
+		return
+	}
+	if len(line) > supervisorControlLimit {
+		_, _ = io.WriteString(conn, "ERROR request too large\n")
+		return
+	}
+	fields := strings.Fields(string(line))
+	if len(fields) == 0 {
+		_, _ = io.WriteString(conn, "ERROR empty request\n")
+		return
+	}
+	switch strings.ToUpper(fields[0]) {
+	case "STATUS":
+		if !startupComplete {
+			_, _ = io.WriteString(conn, "PREPARING\n")
+		} else if !ready {
+			_, _ = fmt.Fprintf(conn, "STARTING model=%s\n", s.currentModel)
+		} else if s.child == nil {
+			_, _ = io.WriteString(conn, "STOPPED\n")
+		} else {
+			_, _ = fmt.Fprintf(conn, "RUNNING pid=%d model=%s\n", s.child.pid, s.currentModel)
+		}
+	case "RESTART":
+		if !ready {
+			_, _ = io.WriteString(conn, "ERROR ship is still starting; startup/plugin/model readiness is pending\n")
+			return
+		}
+		model := ""
+		for _, field := range fields[1:] {
+			if strings.HasPrefix(field, "model=") {
+				model = strings.TrimPrefix(field, "model=")
+			}
+		}
+		if err := s.restart(model); err != nil {
+			_, _ = fmt.Fprintf(conn, "ERROR %s\n", strings.ReplaceAll(err.Error(), "\n", " "))
+			return
+		}
+		_, _ = fmt.Fprintf(conn, "OK model=%s pid=%d\n", s.currentModel, s.childPID())
+	default:
+		_, _ = io.WriteString(conn, "ERROR unsupported command\n")
+	}
 }
 func(s *shipSupervisor)restart(model string)error{
  oldModel:=s.currentModel

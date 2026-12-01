@@ -717,19 +717,19 @@ func LaunchShip(root string, o LaunchShipOpts) (string, error) {
 		fmt.Fprintf(os.Stderr, "ship startup: reservation for %s changed before runner PID handoff; leaving it untouched\n", name)
 	}
 	readyStarted := time.Now()
-	if err:=waitForSupervisorSocket(root,name,supervisorReadyTimeout);err!=nil{return "",fmt.Errorf("ship %s did not become ready after %s: %w",name,time.Since(readyStarted),err)}
-	fmt.Fprintf(os.Stderr, "ship startup: %s supervisor socket ready after %s\n", name, time.Since(readyStarted))
+	if err:=waitForSupervisorControlSocket(root,name,supervisorReadyTimeout);err!=nil{return "",fmt.Errorf("ship %s did not publish its control socket after %s: %w",name,time.Since(readyStarted),err)}
+	fmt.Fprintf(os.Stderr, "ship startup: %s supervisor control socket ready after %s\n", name, time.Since(readyStarted))
 	return name,nil
 }
 
-func waitForSupervisorSocket(root, shipID string, timeout time.Duration) error {
+func waitForSupervisorControlSocket(root, shipID string, timeout time.Duration) error {
  socketPath:=SocketPath(root,shipID);deadline:=time.Now().Add(timeout)
  for time.Now().Before(deadline) {
   if info,err:=os.Stat(socketPath);err==nil&&info.Mode()&os.ModeSocket!=0{return nil}
-  if !isShipRunning(root,shipID){return fmt.Errorf("termctl-run exited before in-PTY supervisor became ready")}
+  if !isShipRunning(root,shipID){return fmt.Errorf("termctl-run exited before in-PTY supervisor published its control socket")}
   time.Sleep(100*time.Millisecond)
  }
- return fmt.Errorf("timed out waiting for in-PTY supervisor socket %s",socketPath)
+ return fmt.Errorf("timed out waiting for in-PTY supervisor control socket %s",socketPath)
 }
 
 // StopShip stops a running ship by ID, cleans up its termctl pipe, comms
