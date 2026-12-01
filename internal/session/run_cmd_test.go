@@ -111,7 +111,6 @@ func TestBuildInnerCommandDoesNotLeakParentShipIdentity(t *testing.T) {
 	}
 }
 
-
 func TestProcessExitDetails(t *testing.T) {
 	t.Run("successful exit", func(t *testing.T) {
 		cmd := exec.Command("sh", "-c", "exit 0")
