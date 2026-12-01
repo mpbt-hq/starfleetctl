@@ -17,6 +17,7 @@ func TestShipProcessEnvDefiantStartsVoyager(t *testing.T) {
 		"STARFLEET_LAUNCH_TYPE=terminal",
 		"STARFLEET_CLASS=cruiser",
 		"STARFLEET_BUS_DIR=/tmp/fleet-bus",
+		"STARFLEET_START_ID=parent-start",
 	}
 	got := shipProcessEnv(base, "Voyager", "ship", "Enterprise", "background", "scout")
 	values := map[string][]string{}
@@ -33,6 +34,9 @@ func TestShipProcessEnvDefiantStartsVoyager(t *testing.T) {
 		"STARFLEET_LAUNCH_TYPE": "background",
 		"STARFLEET_CLASS": "scout",
 		"STARFLEET_BUS_DIR": "/tmp/fleet-bus",
+	}
+	if len(values["STARFLEET_START_ID"]) != 0 {
+		t.Errorf("inherited startup trace ID leaked: %v", values["STARFLEET_START_ID"])
 	}
 	for key, value := range want {
 		if len(values[key]) != 1 || values[key][0] != value {

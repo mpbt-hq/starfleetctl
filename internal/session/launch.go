@@ -77,6 +77,7 @@ type LaunchVars struct {
 	Model      string // model id (opencode --model value)
 	Class      string // ship class/role
 	Mode       string // "pty" | "api"; empty => "pty"
+	StartID     string // correlated startup trace identifier
 }
 
 func runLaunch(root string, args []string) int {
@@ -272,6 +273,11 @@ func computeLaunch(root string, args []string) (*LaunchVars, error) {
 		}
 	}
 
+	startID, sessionRunStarted := startupTraceBegin(shipID, "", "session_run")
+	_ = os.Setenv("STARFLEET_START_ID", startID)
+	_ = os.Setenv("STARFLEET_SHIP_ID", shipID)
+	startupTraceEvent(shipID, startID, "identity_resolve", "end", time.Since(sessionRunStarted), nil)
+
 	// Pipe path is deterministic (needed for LaunchVars)
 	pipePath := PipePath(root, shipID)
 
@@ -319,7 +325,10 @@ func computeLaunch(root string, args []string) (*LaunchVars, error) {
 		// Generate per-ship temp opencode config for local/terminal ships too.
 		// Local ships use "ask" as default (matching old terminal.json behavior),
 		// not "deny" like background ships.
+		configStarted := time.Now()
+		startupTraceEvent(shipID, startID, "opencode_config_generation", "begin", 0, nil)
 		opencodeConfigPath, err := generateOpencodeConfig(root, shipID, "terminal", false, model, "")
+		startupTraceEvent(shipID, startID, "opencode_config_generation", "end", time.Since(configStarted), err)
 		if err != nil {
 			return nil, fmt.Errorf("generate opencode config: %w", err)
 		}
@@ -343,6 +352,7 @@ func computeLaunch(root string, args []string) (*LaunchVars, error) {
 		}
 	}
 
+	startupTraceEvent(shipID, startID, "session_run", "end", time.Since(sessionRunStarted), nil)
 	return &LaunchVars{
 		ShipID:      shipID,
 		Role:        "ship",
@@ -357,6 +367,7 @@ func computeLaunch(root string, args []string) (*LaunchVars, error) {
 		Provider:    providerFromModel(model),
 		Model:       model,
 		Class:       class,
+		StartID:     startID,
 	}, nil
 }
 
@@ -565,8 +576,10 @@ func transferShipReservationToRunner(root, shipID string, reservationPID int) (b
 // assigned ship ID. It is the in-process core of `session ship-run`, also used
 // by the web console's "new ship" action. The terminal survives the caller's
 // return (it runs in a detached child process).
-func LaunchShip(root string, o LaunchShipOpts) (string, error) {
+func LaunchShip(root string, o LaunchShipOpts) (shipID string, retErr error) {
 	name := o.Name
+	startID, launchStarted := startupTraceBegin(o.Name, "", "launch_ship")
+	defer func() { startupTraceEnd(name, startID, "launch_ship", launchStarted, retErr) }()
 	model := o.Model
 	parent := o.Parent
 	launchType := o.LaunchType
@@ -601,6 +614,7 @@ func LaunchShip(root string, o LaunchShipOpts) (string, error) {
 		return "", fmt.Errorf("'%s' already running — stop it first (session stop %s)", name, name)
 	}
 
+	startupTraceEvent(name, startID, "reservation", "complete", time.Since(launchStarted), nil)
 	cleanupOpencodeConfigFiles(root, name)
 
 	// State files under .starfleet-ai/var/ships/
@@ -678,6 +692,7 @@ func LaunchShip(root string, o LaunchShipOpts) (string, error) {
 			Model:       model,
 			Class:       o.Class,
 			Mode:        "api",
+			StartID:     startID,
 		}
 		if vars.Provider == "" {
 			vars.Provider = providerFromModel(model)
@@ -707,7 +722,7 @@ func LaunchShip(root string, o LaunchShipOpts) (string, error) {
 	vars := &LaunchVars{
 		ShipID:name, Role:"ship", PipePath:pipePath, Client:"opencode-ship",
 		ShellCmd:inner, LaunchType:launchType, Parent:supervisorParent,
-		Provider:o.Provider, Model:effectiveModel, Class:o.Class, Mode:"pty",
+		Provider:o.Provider, Model:effectiveModel, Class:o.Class, Mode:"pty", StartID: startID,
 	}
 	if vars.Provider=="" { vars.Provider=providerFromModel(effectiveModel) }
 	if err:=spawnSessionAt(root,vars,logPath);err!=nil{return "",err}
@@ -717,7 +732,12 @@ func LaunchShip(root string, o LaunchShipOpts) (string, error) {
 		fmt.Fprintf(os.Stderr, "ship startup: reservation for %s changed before runner PID handoff; leaving it untouched\n", name)
 	}
 	readyStarted := time.Now()
-	if err:=waitForSupervisorControlSocket(root,name,supervisorReadyTimeout);err!=nil{return "",fmt.Errorf("ship %s did not publish its control socket after %s: %w",name,time.Since(readyStarted),err)}
+	startupTraceEvent(name, startID, "supervisor_control_socket_wait", "begin", 0, nil)
+	if err:=waitForSupervisorControlSocket(root,name,supervisorReadyTimeout);err!=nil {
+		startupTraceEvent(name, startID, "supervisor_control_socket_wait", "end", time.Since(readyStarted), err)
+		return "",fmt.Errorf("ship %s did not publish its control socket after %s: %w",name,time.Since(readyStarted),err)
+	}
+	startupTraceEvent(name, startID, "supervisor_control_socket_wait", "end", time.Since(readyStarted), nil)
 	fmt.Fprintf(os.Stderr, "ship startup: %s supervisor control socket ready after %s\n", name, time.Since(readyStarted))
 	return name,nil
 }
@@ -1104,7 +1124,16 @@ func spawnSession(root string, vars *LaunchVars) error {
 
 // spawnSessionAt is spawnSession with an explicit log path. An empty logPath
 // defaults to .starfleet-ai/var/ships/<shipID>.log (the canonical location).
-func spawnSessionAt(root string, vars *LaunchVars, logPath string) error {
+func spawnSessionAt(root string, vars *LaunchVars, logPath string) (retErr error) {
+	if vars.StartID == "" {
+		vars.StartID = os.Getenv("STARFLEET_START_ID")
+	}
+	if vars.StartID == "" {
+		vars.StartID = newStartupTraceID()
+	}
+	spawnTraceStarted := time.Now()
+	startupTraceEvent(vars.ShipID, vars.StartID, "termctl_spawn", "begin", 0, nil)
+	defer func() { startupTraceEvent(vars.ShipID, vars.StartID, "termctl_spawn", "end", time.Since(spawnTraceStarted), retErr) }()
 	// Ensure pipe directory exists
 	if err := os.MkdirAll(filepath.Dir(vars.PipePath), 0o755); err != nil {
 		return fmt.Errorf("mkdir pipe dir: %w", err)
@@ -1132,7 +1161,7 @@ func spawnSessionAt(root string, vars *LaunchVars, logPath string) error {
 		target = shipnames.FlagshipName(root)
 	}
 	childEnv := shipProcessEnv(os.Environ(), vars.ShipID, role, target, launchType, vars.Class)
-	childEnv = append(childEnv, "MPBT_WORKSPACE_ROOT="+root)
+	childEnv = append(childEnv, "MPBT_WORKSPACE_ROOT="+root, "STARFLEET_START_ID="+vars.StartID)
 
 	// Open log file for child output (so it doesn't inherit parent's stdout/stderr
 	// which get closed when starfleetctl exits)
