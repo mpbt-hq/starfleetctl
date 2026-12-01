@@ -106,6 +106,33 @@ func TestDoStatusKeepsLiveShipPID(t *testing.T) {
 	}
 }
 
+// TestDoStatusUsesExplicitShipPID proves that launch registration records
+// the newly spawned long-lived runner, not the webserver/helper that initiated
+// the launch. The explicit PID must also replace a still-live stale writer PID.
+func TestDoStatusUsesExplicitShipPID(t *testing.T) {
+	b := newTestBus(t, "TestShip")
+	webPID := livePID(t)
+	shipPID := livePID(t)
+	writeStatusRecord(t, b, "TestShip", StatusRecord{
+		Epoch: time.Now().Unix(),
+		ISO:   time.Now().UTC().Format(time.RFC3339),
+		Agent: "TestShip",
+		State: "starting",
+		PID:   webPID,
+	})
+
+	if err := b.DoStatus("starting", "launched", StatusPatch{PID: shipPID}); err != nil {
+		t.Fatal(err)
+	}
+	rec, ok := parseStatusFile(b.sfile(b.ShipID))
+	if !ok {
+		t.Fatal("no status file after DoStatus")
+	}
+	if rec.PID != shipPID {
+		t.Fatalf("launch status PID = %d, want spawned ship PID %d (writer PID %d)", rec.PID, shipPID, os.Getpid())
+	}
+}
+
 // TestDoInitKeepsLiveShipPIDAndFields proves that the ack path (comms init)
 // keeps the PID of the live ship process and does not drop the existing
 // plugin-liveness and status fields.

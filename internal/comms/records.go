@@ -87,6 +87,9 @@ type StatusRecord struct {
 // set. Progress < 0 means "not specified" so a caller can distinguish "leave
 // unchanged" from "set to 0".
 type StatusPatch struct {
+	// PID explicitly identifies the long-lived process represented by a
+	// launch status. Zero keeps the normal status-writer fallback behavior.
+	PID          int
 	Task         string
 	TaskSet      bool // explicitly set Task even to "" (clear) — status report leaves it unset
 	Progress     int

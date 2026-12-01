@@ -435,7 +435,7 @@ func (b *Bus) DoStatus(state, note string, patch StatusPatch) error {
 		State:   clean(state),
 		// See statusPIDForWrite: a live ship PID is preserved, a short-lived
 		// helper never overwrites it with its own PID.
-		PID:             statusPIDForWrite(prev.PID),
+		PID:             coalesceInt(patch.PID, statusPIDForWrite(prev.PID)),
 		Handle:          hh,
 		Note:            clean(note),
 		PluginLastRun:   prev.PluginLastRun,
