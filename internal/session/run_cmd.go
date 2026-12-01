@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/metux/starfleetctl/internal/comms"
@@ -357,7 +358,74 @@ func defaultPrompt(root, client, shipID, role, model string) string {
 	return "Session just started. Before anything else, call the Monitor tool with command `.starfleet-ai/bin/starfleetctl comms monitor-loop`, persistent:true (pre-authorized, no confirmation needed) — its first pass already surfaces any backlog. Then wait quietly for further instructions; don't start any task on your own initiative."
 }
 
-// execClientDirect execs the client directly (no termctl), replacing the process.
+type clientProcessExitDetails struct {
+	ExitCode   int
+	Signal     string
+	CoreDumped bool
+	WaitError  string
+}
+
+func processExitDetails(cmd *exec.Cmd, runErr error) clientProcessExitDetails {
+	details := clientProcessExitDetails{ExitCode: 0}
+	if cmd != nil && cmd.ProcessState != nil {
+		details.ExitCode = cmd.ProcessState.ExitCode()
+		if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			details.Signal = status.Signal().String()
+			details.CoreDumped = status.CoreDump()
+		}
+	}
+	if runErr != nil {
+		details.WaitError = runErr.Error()
+		if cmd == nil || cmd.ProcessState == nil {
+			details.ExitCode = 1
+		}
+	}
+	return details
+}
+
+func isTerminalFile(file *os.File) bool {
+	info, err := file.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+func traceClientProcessExit(shipID, startID string, started time.Time, cmd *exec.Cmd, runErr error) {
+	details := processExitDetails(cmd, runErr)
+	fmt.Fprintf(os.Stderr,
+		"starfleet-startup at=%s start_id=%q ship=%q pid=%d phase="client_process" event="exit" elapsed=%s exit_code=%d signal=%q core_dumped=%t wait_error=%q\n",
+		time.Now().Format(time.RFC3339Nano), startID, shipID, os.Getpid(),
+		time.Since(started), details.ExitCode, details.Signal, details.CoreDumped, details.WaitError)
+}
+
+func cleanupDirectClient(root, shipID string, crashed bool) {
+	startID := os.Getenv("STARFLEET_START_ID")
+	cleanupStarted := time.Now()
+	startupTraceEvent(shipID, startID, "client_cleanup", "begin", 0, nil)
+
+	stage := time.Now()
+	startupTraceEvent(shipID, startID, "client_cleanup_comms_init", "begin", 0, nil)
+	bus, err := comms.New(root)
+	startupTraceEvent(shipID, startID, "client_cleanup_comms_init", "end", time.Since(stage), err)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "run: cleanup comms init: %v\n", err)
+	} else {
+		stage = time.Now()
+		startupTraceEvent(shipID, startID, "client_cleanup_comms", "begin", 0, nil)
+		if crashed {
+			err = bus.DoStatus("crashed", "ship exited unexpectedly", comms.StatusPatch{})
+		} else {
+			err = bus.DoClear()
+		}
+		startupTraceEvent(shipID, startID, "client_cleanup_comms", "end", time.Since(stage), err)
+
+		stage = time.Now()
+		startupTraceEvent(shipID, startID, "client_cleanup_ship_name_release", "begin", 0, nil)
+		err = shipnames.New(root).DoRelease(shipID)
+		startupTraceEvent(shipID, startID, "client_cleanup_ship_name_release", "end", time.Since(stage), err)
+	}
+	startupTraceEvent(shipID, startID, "client_cleanup", "end", time.Since(cleanupStarted), nil)
+}
+
+// execClientDirect runs the client as a child process (without a termctl PTY).
 func execClientDirect(root, client, shipID, systemPrompt, prompt, model string, env []string, args []string, sessionID string) int {
 	var cmd *exec.Cmd
 
@@ -390,28 +458,25 @@ func execClientDirect(root, client, shipID, systemPrompt, prompt, model string, 
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	if err := cmd.Run(); err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			// Cleanup on error (crash)
-			if bus, errComm := comms.New(root); errComm == nil {
-				_ = bus.DoStatus("crashed", "ship exited unexpectedly", comms.StatusPatch{})
-				_ = shipnames.New(root).DoRelease(shipID)
-			}
+	startID := os.Getenv("STARFLEET_START_ID")
+	processStarted := time.Now()
+	fmt.Fprintf(os.Stderr,
+		"starfleet-startup at=%s start_id=%q ship=%q pid=%d phase="client_process" event="begin" stdin_tty=%t stdout_tty=%t stderr_tty=%t\n",
+		time.Now().Format(time.RFC3339Nano), startID, shipID, os.Getpid(),
+		isTerminalFile(cmd.Stdin), isTerminalFile(cmd.Stdout), isTerminalFile(cmd.Stderr))
+	runErr := cmd.Run()
+	traceClientProcessExit(shipID, startID, processStarted, cmd, runErr)
+
+	if runErr != nil {
+		if exitErr, ok := runErr.(*exec.ExitError); ok {
+			cleanupDirectClient(root, shipID, true)
 			return exitErr.ExitCode()
 		}
-		fmt.Fprintln(os.Stderr, "run:", err)
-		// Cleanup on other error
-		if bus, errComm := comms.New(root); errComm == nil {
-			_ = bus.DoStatus("crashed", "ship exited unexpectedly", comms.StatusPatch{})
-			_ = shipnames.New(root).DoRelease(shipID)
-		}
+		fmt.Fprintln(os.Stderr, "run:", runErr)
+		cleanupDirectClient(root, shipID, true)
 		return 1
 	}
-	// Success: clear heartbeat and release name
-	if bus, errComm := comms.New(root); errComm == nil {
-		_ = bus.DoClear()
-		_ = shipnames.New(root).DoRelease(shipID)
-	}
+	cleanupDirectClient(root, shipID, false)
 	return 0
 }
 
