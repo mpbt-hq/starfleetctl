@@ -111,6 +111,25 @@ starfleetctl session autoscale need 3 \
   --dry-run
 ```
 
+## Startup tracing
+
+Ship startup writes timestamped `starfleet-startup` records to standard error.
+The records include a shared `start_id`, ship identity, PID, phase, event and
+elapsed time. The same identifier is propagated from the launcher through
+`termctl-run`, the in-PTY supervisor and the OpenCode child, so output from
+different processes can be correlated.
+
+The trace covers terminal-run preparation, model-proxy configuration,
+per-provider catalog discovery, model validation, generated config, terminal
+spawn, supervisor control-socket publication, OpenCode exec and plugin/model
+readiness. Provider records include the provider ID, request duration and
+number of discovered models; they never include API keys.
+
+For an interactive launch, pre-spawn records are printed on the invoking
+console and supervisor records are also visible on the ship's PTY. Detached
+ships capture child stdout/stderr in their per-ship log. Search those streams
+for `starfleet-startup` and group records by `start_id`.
+
 ## Ship Names
 
 ```sh

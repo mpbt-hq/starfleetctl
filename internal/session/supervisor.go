@@ -64,9 +64,13 @@ func RunShipSupervisor(root string, args []string) int {
  forceNew, err := strconv.ParseBool(args[6]); if err != nil { fmt.Fprintln(os.Stderr, err); return 2 }
  if root == "" { root = os.Getenv("MPBT_WORKSPACE_ROOT") }
  if root == "" { fmt.Fprintln(os.Stderr, "ship-supervisor: MPBT_WORKSPACE_ROOT is not set"); return 1 }
+ startID := os.Getenv("STARFLEET_START_ID")
+ if startID == "" { startID = newStartupTraceID() }
+ _ = os.Setenv("STARFLEET_START_ID", startID)
  s := &shipSupervisor{root:root, ttyFD:int(os.Stdin.Fd()), signals:make(chan os.Signal,4),
   opts:shipSupervisorOptions{shipID:args[0],model:args[1],launchType:args[2],parent:args[3],class:args[4],unrestricted:unrestricted,forceNew:forceNew}}
- if err := s.run(); err != nil { fmt.Fprintln(os.Stderr,"ship-supervisor:",err); return 1 }
+ runErr := s.run()
+ if runErr != nil { fmt.Fprintln(os.Stderr,"ship-supervisor:",runErr); return 1 }
  return 0
 }
 
@@ -84,7 +88,17 @@ func RunShipExec(args []string) int {
  return 0
 }
 
-func (s *shipSupervisor) run() error {
+func (s *shipSupervisor) run() (retErr error) {
+ supervisorStartupStarted := time.Now()
+ startupReady := false
+ startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "supervisor_startup", "begin", 0, nil)
+ defer func() {
+  if !startupReady {
+   traceErr := retErr
+   if traceErr == nil { traceErr = errors.New("supervisor exited before plugin readiness") }
+   startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "supervisor_startup", "end", time.Since(supervisorStartupStarted), traceErr)
+  }
+ }()
 	defer s.removeCurrentConfig()
 	s.runnerPGID, _ = unix.Getpgid(0)
 	sid, sidErr := unix.Getsid(0)
@@ -107,14 +121,19 @@ func (s *shipSupervisor) run() error {
 	// Launch callers can return immediately while the supervisor prepares and
 	// starts OpenCode; STATUS reports PREPARING until that stage completes.
 	socketPath := SocketPath(s.root, s.opts.shipID)
+	socketStarted := time.Now()
+	startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "control_socket", "begin", 0, nil)
 	if err := os.MkdirAll(filepath.Dir(socketPath), 0755); err != nil {
+		startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "control_socket", "end", time.Since(socketStarted), err)
 		return err
 	}
 	_ = os.Remove(socketPath)
 	listener, err := net.Listen("unix", socketPath)
 	if err != nil {
+		startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "control_socket", "end", time.Since(socketStarted), err)
 		return err
 	}
+	startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "control_socket", "end", time.Since(socketStarted), nil)
 	defer func() {
 		_ = listener.Close()
 		_ = os.Remove(socketPath)
@@ -169,6 +188,8 @@ func (s *shipSupervisor) run() error {
 				return fmt.Errorf("initial OpenCode readiness failed: %w", readyErr)
 			}
 			ready = true
+			startupReady = true
+			startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "supervisor_startup", "end", time.Since(supervisorStartupStarted), nil)
 			s.opts.forceNew = false
 		case sig := <-signalCh:
 			fmt.Fprintf(os.Stderr, "ship-supervisor: received %s; stopping child group %d\n", sig, s.childPID())
@@ -197,14 +218,26 @@ func(s *shipSupervisor) childDone()<-chan error{if s.child==nil{return nil};retu
 
 func(s *shipSupervisor) prepareChild(model string)(string,string,error){
  if model==""{model=s.currentModel};if model==""{model=s.opts.model};if model==""{model="nvidia/nemotron-3-ultra-550b-a55b"}
- mpCfg,err:=modelproxy.Load(s.root);if err!=nil{return "","",fmt.Errorf("model-proxy config: %w",err)}
- catalogStarted:=time.Now()
- catalog:=mpCfg.LoadProviderCatalog()
- fmt.Fprintf(os.Stderr,"ship startup: provider model catalog discovery took %s\n",time.Since(catalogStarted))
- if err:=validateModelAvailableWithCatalog(mpCfg,catalog,model);err!=nil{return "","",fmt.Errorf("model validation failed: %w",err)}
+ configLoadStarted := time.Now()
+ startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "modelproxy_config_load", "begin", 0, nil)
+ mpCfg, err := modelproxy.Load(s.root)
+ startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "modelproxy_config_load", "end", time.Since(configLoadStarted), err)
+ if err != nil { return "", "", fmt.Errorf("model-proxy config: %w", err) }
+ catalogStarted := time.Now()
+ startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "provider_catalog", "begin", 0, nil)
+ catalog := mpCfg.LoadProviderCatalog()
+ startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "provider_catalog", "end", time.Since(catalogStarted), nil)
+ validationStarted := time.Now()
+ startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "model_validation", "begin", 0, nil)
+ validationErr := validateModelAvailableWithCatalog(mpCfg, catalog, model)
+ startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "model_validation", "end", time.Since(validationStarted), validationErr)
+ if validationErr != nil { return "", "", fmt.Errorf("model validation failed: %w", validationErr) }
  configPath:=filepath.Join(s.root,".starfleet-ai","var","ships",fmt.Sprintf("%s.opencode.%d.%d.json",s.opts.shipID,os.Getpid(),time.Now().UnixNano()))
  stage:=time.Now()
- path,err:=generateOpencodeConfigAtWithCatalog(s.root,s.opts.shipID,s.opts.launchType,s.opts.unrestricted,model,s.opts.class,configPath,mpCfg,catalog);if err!=nil{return "","",err}
+ startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "opencode_config_generation", "begin", 0, nil)
+ path,err:=generateOpencodeConfigAtWithCatalog(s.root,s.opts.shipID,s.opts.launchType,s.opts.unrestricted,model,s.opts.class,configPath,mpCfg,catalog)
+ startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "opencode_config_generation", "end", time.Since(stage), err)
+ if err!=nil{return "","",err}
  fmt.Fprintf(os.Stderr,"ship startup: supervisor config generation took %s\n",time.Since(stage))
  data,err:=os.ReadFile(path);if err!=nil{_=os.Remove(path);return "","",err}
  var cfg map[string]any;if err:=json.Unmarshal(data,&cfg);err!=nil{_=os.Remove(path);return "","",err}
@@ -216,7 +249,9 @@ func(s *shipSupervisor) startChild(model string,forceNew bool)error{
  sessionID:=""
  if !forceNew {
   stage:=time.Now()
+  startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "session_lookup", "begin", 0, nil)
   sessionID,err=findLastSessionForShip(s.root,s.opts.shipID)
+  startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "session_lookup", "end", time.Since(stage), err)
   fmt.Fprintf(os.Stderr,"ship startup: session lookup took %s\n",time.Since(stage))
   if err!=nil{_=os.Remove(configPath);return fmt.Errorf("resolve existing OpenCode session: %w",err)}
  }
@@ -245,12 +280,15 @@ func(s *shipSupervisor) startPreparedChild(configPath,effective,sessionID string
  env:=replaceSupervisorEnv(os.Environ(),"OPENCODE_CONFIG",configPath)
  env=replaceSupervisorEnv(env,"OPENCODE_DISABLE_CLAUDE_CODE_PROMPT","1")
  cmd.Env=env
+ execStarted := time.Now()
+ startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "opencode_exec", "begin", 0, nil)
  child, startErr:=startForegroundProcess(s.ttyFD,cmd,func()error{
   _=readyR.Close()
   _,writeErr:=readyW.Write([]byte{1})
   _=readyW.Close()
   return writeErr
  })
+ startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "opencode_exec", "end", time.Since(execStarted), startErr)
  if startErr!=nil{_=readyR.Close();_=readyW.Close();_=s.restoreForeground();return startErr}
  s.child=child;s.currentModel=effective;s.currentSessionID=sessionID;s.currentConfigPath=configPath
  fmt.Fprintf(os.Stderr,"ship-supervisor: OpenCode child pid=%d model=%s session=%s\n",child.pid,effective,sessionID)
@@ -274,7 +312,10 @@ func startForegroundProcess(ttyFD int, cmd *exec.Cmd, release func() error) (*su
  return child,nil
 }
 
-func(s *shipSupervisor) waitReady(timeout time.Duration)error{
+func(s *shipSupervisor) waitReady(timeout time.Duration) (retErr error) {
+ readinessStarted := time.Now()
+ startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "plugin_readiness", "begin", 0, nil)
+ defer func() { startupTraceEvent(s.opts.shipID, os.Getenv("STARFLEET_START_ID"), "plugin_readiness", "end", time.Since(readinessStarted), retErr) }()
  if s.child==nil{return errors.New("no OpenCode child")}
  started:=time.Now()
  probeStarted:=time.Now()

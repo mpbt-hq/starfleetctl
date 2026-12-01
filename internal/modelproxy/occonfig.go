@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -434,7 +435,20 @@ func (c *Config) LoadProviderCatalog() *ProviderCatalog {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			catalog.infos[index] = c.modelInfoFor(c.Providers[index])
+			provider := c.Providers[index]
+			startID := os.Getenv("STARFLEET_START_ID")
+			shipID := os.Getenv("STARFLEET_SHIP_ID")
+			started := time.Now()
+			if startID != "" {
+				fmt.Fprintf(os.Stderr, "starfleet-startup at=%s start_id=%q ship=%q pid=%d phase=provider_catalog provider=%q event=begin direct=%t\n",
+					time.Now().UTC().Format(time.RFC3339Nano), startID, shipID, os.Getpid(), provider.ID, provider.Direct)
+			}
+			infos := c.modelInfoFor(provider)
+			catalog.infos[index] = infos
+			if startID != "" {
+				fmt.Fprintf(os.Stderr, "starfleet-startup at=%s start_id=%q ship=%q pid=%d phase=provider_catalog provider=%q event=end elapsed=%s models=%d\n",
+					time.Now().UTC().Format(time.RFC3339Nano), startID, shipID, os.Getpid(), provider.ID, time.Since(started), len(infos))
+			}
 		}(i)
 	}
 	wg.Wait()

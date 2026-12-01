@@ -8,6 +8,7 @@ import "strings"
 // shipProcessEnv returns a child environment with all inherited fleet identity
 // keys removed and replaced by the identity explicitly assigned to that child.
 // Unrelated STARFLEET_* settings (notably STARFLEET_BUS_DIR) are preserved.
+// STARFLEET_START_ID is replaced separately with the child launch ID.
 func shipProcessEnv(base []string, shipID, role, target, launchType, class string) []string {
 	env := make([]string, 0, len(base)+5)
 	for _, kv := range base {
@@ -16,7 +17,8 @@ func shipProcessEnv(base []string, shipID, role, target, launchType, class strin
 			strings.HasPrefix(kv, "STARFLEET_ROLE="),
 			strings.HasPrefix(kv, "STARFLEET_TARGET="),
 			strings.HasPrefix(kv, "STARFLEET_LAUNCH_TYPE="),
-			strings.HasPrefix(kv, "STARFLEET_CLASS="):
+			strings.HasPrefix(kv, "STARFLEET_CLASS="),
+			strings.HasPrefix(kv, "STARFLEET_START_ID="):
 			continue
 		}
 		env = append(env, kv)

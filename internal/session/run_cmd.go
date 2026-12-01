@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/metux/starfleetctl/internal/comms"
 	"github.com/metux/starfleetctl/internal/modelproxy"
@@ -48,11 +49,24 @@ Examples:
 `
 
 // RunCmd implements the top-level `starfleetctl run` command.
-func RunCmd(root string, args []string) int {
+func RunCmd(root string, args []string) (exitCode int) {
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
 		fmt.Print(runUsage)
 		return 0
 	}
+	startID, runStarted := startupTraceBegin("", "", "run_prepare")
+	_ = os.Setenv("STARFLEET_START_ID", startID)
+	prepareCompleted := false
+	defer func() {
+		if prepareCompleted {
+			return
+		}
+		var traceErr error
+		if exitCode != 0 {
+			traceErr = fmt.Errorf("run preparation exited with status %d", exitCode)
+		}
+		startupTraceEnd(os.Getenv("STARFLEET_SHIP_ID"), startID, "run_prepare", runStarted, traceErr)
+	}()
 
 	client := "opencode"
 	flagship := false
@@ -129,6 +143,7 @@ func RunCmd(root string, args []string) int {
 	}
 
 	// Resolve ship name
+	identityStarted := time.Now()
 	shipID := name
 	role := "ship"
 
@@ -152,7 +167,12 @@ func RunCmd(root string, args []string) int {
 		}
 	}
 
+	_ = os.Setenv("STARFLEET_SHIP_ID", shipID)
+	startupTraceEvent(shipID, startID, "identity_resolve", "end", time.Since(identityStarted), nil)
+
 	// Look up previous session to resume, unless --new is specified
+	sessionLookupStarted := time.Now()
+	startupTraceEvent(shipID, startID, "session_lookup", "begin", 0, nil)
 	sessionID := ""
 	if client == "opencode" && !forceNew {
 		var err error
@@ -162,6 +182,8 @@ func RunCmd(root string, args []string) int {
 			fmt.Fprintf(os.Stderr, "run: warning: session lookup failed: %v\n", err)
 		}
 	}
+
+	startupTraceEvent(shipID, startID, "session_lookup", "end", time.Since(sessionLookupStarted), nil)
 
 	// Load instructions
 	instructionsPath := filepath.Join(root, ".starfleet-ai", "var", "sop.d", "index.md")
@@ -197,11 +219,20 @@ func RunCmd(root string, args []string) int {
 	}
 	if client == "opencode" {
 		// Resolve provider prefix
+		providerConfigStarted := time.Now()
+		startupTraceEvent(shipID, startID, "provider_config_discovery", "begin", 0, nil)
 		proxyProviders := modelproxy.ProviderConfigs(root, shipID)
+		startupTraceEvent(shipID, startID, "provider_config_discovery", "end", time.Since(providerConfigStarted), nil)
 		if proxyProviders != nil && effectiveModel != "" {
+			configLoadStarted := time.Now()
+			startupTraceEvent(shipID, startID, "modelproxy_config_load", "begin", 0, nil)
 			mpCfg, err := modelproxy.Load(root)
+			startupTraceEvent(shipID, startID, "modelproxy_config_load", "end", time.Since(configLoadStarted), err)
 			if err == nil {
+				providerLookupStarted := time.Now()
+				startupTraceEvent(shipID, startID, "provider_model_lookup", "begin", 0, nil)
 				provider := mpCfg.FindProviderForModel(effectiveModel)
+				startupTraceEvent(shipID, startID, "provider_model_lookup", "end", time.Since(providerLookupStarted), nil)
 				if provider != "" {
 					if i := strings.IndexByte(effectiveModel, '/'); i < 0 || effectiveModel[:i] != provider {
 						effectiveModel = provider + "/" + effectiveModel
@@ -210,11 +241,18 @@ func RunCmd(root string, args []string) int {
 			}
 		}
 		// Validate model availability (hard stop)
+		validationStarted := time.Now()
+		startupTraceEvent(shipID, startID, "model_validation", "begin", 0, nil)
 		if err := validateModelAvailable(root, effectiveModel); err != nil {
+			startupTraceEvent(shipID, startID, "model_validation", "end", time.Since(validationStarted), err)
 			fmt.Fprintln(os.Stderr, "run: model validation failed:", err)
 			return 1
 		}
+		startupTraceEvent(shipID, startID, "model_validation", "end", time.Since(validationStarted), nil)
+		configStarted := time.Now()
+		startupTraceEvent(shipID, startID, "opencode_config_generation", "begin", 0, nil)
 		configPath, err := generateOpencodeConfig(root, shipID, "terminal", false, effectiveModel, "")
+		startupTraceEvent(shipID, startID, "opencode_config_generation", "end", time.Since(configStarted), err)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "run: generate opencode config:", err)
 			return 1
@@ -237,6 +275,9 @@ func RunCmd(root string, args []string) int {
 	// Build env vars for client
 	env := runClientEnv(shipID, role, root, client)
 
+	prepareCompleted = true
+	startupTraceEnd(shipID, startID, "run_prepare", runStarted, nil)
+	startupTraceEvent(shipID, startID, "client_dispatch", "begin", 0, nil)
 	if useExec {
 		return execClientDirect(root, client, shipID, systemPrompt, prompt, model, env, clientArgs, sessionID)
 	}
@@ -383,6 +424,7 @@ func execClientTermctl(root, client, shipID, role, systemPrompt, prompt, model s
 		Parent:     shipnames.FlagshipName(root),
 		Model:      model,
 		Provider:   providerFromModel(model),
+		StartID:    os.Getenv("STARFLEET_START_ID"),
 	}
 
 	if err := spawnSessionAt(root, vars, logPath); err != nil {
