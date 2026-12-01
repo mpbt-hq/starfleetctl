@@ -4,9 +4,14 @@
 package session
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/metux/starfleetctl/internal/shipnames"
@@ -153,5 +158,72 @@ func TestIsTerminalFile(t *testing.T) {
 	defer file.Close()
 	if isTerminalFile(file) {
 		t.Fatal("/dev/null must not be reported as a terminal")
+	}
+}
+
+// TestPrepareOpenCodeRunConfigReusesProviderCatalog verifies the direct run
+// path uses one upstream catalog request for model lookup, validation, and
+// generated provider configuration.
+func TestPrepareOpenCodeRunConfigReusesProviderCatalog(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" || r.URL.Query().Get("provider") != "test" {
+			http.NotFound(w, r)
+			return
+		}
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"test-model"}]}`))
+	}))
+	defer server.Close()
+
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	confDir := filepath.Join(root, ".starfleet-ai", "conf")
+	if err := os.MkdirAll(confDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	modelProxyConfig := "model_proxy:\n  listen_addr: \"" + strings.TrimPrefix(server.URL, "http://") + "\"\n  providers:\n    - id: test\n      base_url: \"http://unused.invalid/v1\"\n      api_key: test-key\n"
+	if err := os.WriteFile(filepath.Join(confDir, "model-proxy.yaml"), []byte(modelProxyConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	effectiveModel, configPath, err := prepareOpenCodeRunConfig(root, "Voyager", "test-model", "test-start")
+	if err != nil {
+		t.Fatalf("prepareOpenCodeRunConfig: %v", err)
+	}
+	defer os.Remove(configPath)
+	if effectiveModel != "test/test-model" {
+		t.Fatalf("effective model = %q, want test/test-model", effectiveModel)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("provider catalog requests = %d, want exactly 1", got)
+	}
+
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("read generated config: %v", err)
+	}
+	var generated map[string]any
+	if err := json.Unmarshal(data, &generated); err != nil {
+		t.Fatalf("decode generated config: %v", err)
+	}
+	if got := generated["model"]; got != "test/test-model" {
+		t.Fatalf("generated model = %v, want test/test-model", got)
+	}
+	providers, ok := generated["provider"].(map[string]any)
+	if !ok {
+		t.Fatalf("generated provider config has type %T", generated["provider"])
+	}
+	provider, ok := providers["test"].(map[string]any)
+	if !ok {
+		t.Fatalf("test provider config missing: %#v", providers)
+	}
+	models, ok := provider["models"].(map[string]any)
+	if !ok {
+		t.Fatalf("test provider models missing: %#v", provider)
+	}
+	if _, ok := models["test-model"]; !ok {
+		t.Fatalf("test-model missing from generated provider config: %#v", models)
 	}
 }

@@ -220,43 +220,11 @@ func RunCmd(root string, args []string) (exitCode int) {
 		effectiveModel = "nvidia/nemotron-3-ultra-550b-a55b"
 	}
 	if client == "opencode" {
-		// Resolve provider prefix
-		providerConfigStarted := time.Now()
-		startupTraceEvent(shipID, startID, "provider_config_discovery", "begin", 0, nil)
-		proxyProviders := modelproxy.ProviderConfigs(root, shipID)
-		startupTraceEvent(shipID, startID, "provider_config_discovery", "end", time.Since(providerConfigStarted), nil)
-		if proxyProviders != nil && effectiveModel != "" {
-			configLoadStarted := time.Now()
-			startupTraceEvent(shipID, startID, "modelproxy_config_load", "begin", 0, nil)
-			mpCfg, err := modelproxy.Load(root)
-			startupTraceEvent(shipID, startID, "modelproxy_config_load", "end", time.Since(configLoadStarted), err)
-			if err == nil {
-				providerLookupStarted := time.Now()
-				startupTraceEvent(shipID, startID, "provider_model_lookup", "begin", 0, nil)
-				provider := mpCfg.FindProviderForModel(effectiveModel)
-				startupTraceEvent(shipID, startID, "provider_model_lookup", "end", time.Since(providerLookupStarted), nil)
-				if provider != "" {
-					if i := strings.IndexByte(effectiveModel, '/'); i < 0 || effectiveModel[:i] != provider {
-						effectiveModel = provider + "/" + effectiveModel
-					}
-				}
-			}
-		}
-		// Validate model availability (hard stop)
-		validationStarted := time.Now()
-		startupTraceEvent(shipID, startID, "model_validation", "begin", 0, nil)
-		if err := validateModelAvailable(root, effectiveModel); err != nil {
-			startupTraceEvent(shipID, startID, "model_validation", "end", time.Since(validationStarted), err)
-			fmt.Fprintln(os.Stderr, "run: model validation failed:", err)
-			return 1
-		}
-		startupTraceEvent(shipID, startID, "model_validation", "end", time.Since(validationStarted), nil)
-		configStarted := time.Now()
-		startupTraceEvent(shipID, startID, "opencode_config_generation", "begin", 0, nil)
-		configPath, err := generateOpencodeConfig(root, shipID, "terminal", false, effectiveModel, "")
-		startupTraceEvent(shipID, startID, "opencode_config_generation", "end", time.Since(configStarted), err)
+		var configPath string
+		var err error
+		effectiveModel, configPath, err = prepareOpenCodeRunConfig(root, shipID, effectiveModel, startID)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "run: generate opencode config:", err)
+			fmt.Fprintln(os.Stderr, "run: prepare opencode config:", err)
 			return 1
 		}
 		os.Setenv("OPENCODE_CONFIG", configPath)
@@ -581,4 +549,51 @@ func buildInnerCommand(root, client, shipID, role, systemPrompt, prompt, model s
 	}
 
 	return strings.Join(parts, "; ")
+}
+
+// prepareOpenCodeRunConfig resolves, validates, and writes the per-run OpenCode
+// config from one provider catalog snapshot. Catalog discovery can involve
+// slow upstream requests, so the lookup, validation, and config assembly must
+// not independently fetch the same providers again.
+func prepareOpenCodeRunConfig(root, shipID, model, startID string) (string, string, error) {
+	configLoadStarted := time.Now()
+	startupTraceEvent(shipID, startID, "modelproxy_config_load", "begin", 0, nil)
+	mpCfg, err := modelproxy.Load(root)
+	startupTraceEvent(shipID, startID, "modelproxy_config_load", "end", time.Since(configLoadStarted), err)
+	if err != nil {
+		return "", "", fmt.Errorf("model-proxy config: %w", err)
+	}
+
+	catalogStarted := time.Now()
+	startupTraceEvent(shipID, startID, "provider_config_discovery", "begin", 0, nil)
+	catalog := mpCfg.LoadProviderCatalog()
+	startupTraceEvent(shipID, startID, "provider_config_discovery", "end", time.Since(catalogStarted), nil)
+
+	providerLookupStarted := time.Now()
+	startupTraceEvent(shipID, startID, "provider_model_lookup", "begin", 0, nil)
+	provider, _ := mpCfg.FindProviderForModelInCatalog(model, catalog)
+	startupTraceEvent(shipID, startID, "provider_model_lookup", "end", time.Since(providerLookupStarted), nil)
+	effectiveModel := model
+	if provider != "" {
+		if i := strings.IndexByte(effectiveModel, '/'); i < 0 || effectiveModel[:i] != provider {
+			effectiveModel = provider + "/" + effectiveModel
+		}
+	}
+
+	validationStarted := time.Now()
+	startupTraceEvent(shipID, startID, "model_validation", "begin", 0, nil)
+	if err := validateModelAvailableWithCatalog(mpCfg, catalog, effectiveModel); err != nil {
+		startupTraceEvent(shipID, startID, "model_validation", "end", time.Since(validationStarted), err)
+		return "", "", fmt.Errorf("model validation failed: %w", err)
+	}
+	startupTraceEvent(shipID, startID, "model_validation", "end", time.Since(validationStarted), nil)
+
+	configStarted := time.Now()
+	startupTraceEvent(shipID, startID, "opencode_config_generation", "begin", 0, nil)
+	configPath, err := generateOpencodeConfigAtWithCatalog(root, shipID, "terminal", false, effectiveModel, "", opencodeConfigPath(root, shipID), mpCfg, catalog)
+	startupTraceEvent(shipID, startID, "opencode_config_generation", "end", time.Since(configStarted), err)
+	if err != nil {
+		return "", "", fmt.Errorf("generate opencode config: %w", err)
+	}
+	return effectiveModel, configPath, nil
 }
