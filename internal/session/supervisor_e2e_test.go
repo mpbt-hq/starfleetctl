@@ -846,7 +846,15 @@ func TestProductionSupervisorCleansChildAndRunnerCrashes(t *testing.T) {
 	if err := os.MkdirAll(binDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	wrapper := "#!/bin/sh\nexec " + shellQuote(self) + " -test.run=^TestFakeOpenCodeProcessHelper$\n"
+	wrapper := "#!/bin/sh\n" +
+		"model=test-model\n" +
+		"while [ \"$#\" -gt 0 ]; do\n" +
+		"  if [ \"$1\" = \"--model\" ] && [ \"$#\" -gt 1 ]; then shift; model=\"$1\"; fi\n" +
+		"  shift\n" +
+		"done\n" +
+		"case \"$model\" in */*) model=${model#*/} ;; esac\n" +
+		"export STARFLEET_TEST_MODEL=\"$model\"\n" +
+		"exec " + shellQuote(self) + " -test.run=^TestFakeOpenCodeProcessHelper$\n"
 	if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte(wrapper), 0755); err != nil {
 		t.Fatal(err)
 	}
