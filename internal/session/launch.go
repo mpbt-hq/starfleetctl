@@ -1389,6 +1389,9 @@ func validateModelAvailableWithCatalog(mpCfg *modelproxy.Config, catalog *modelp
 	}
 	return fmt.Errorf("model %q not found in provider %q (available: %d models) — opencode will fall back to default", model, provider, len(available))
 }
+
+// findLastSessionForShip looks up the most recent opencode session for the given
+// ship name (by title). Returns the session ID if found, empty string otherwise.
 func findLastSessionForShip(root, shipName string) (string, error) {
 	sessions, err := ocsessions.List(ocsessions.ListOpts{
 		Title: shipName,
