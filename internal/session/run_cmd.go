@@ -20,6 +20,7 @@ import (
 	"github.com/metux/starfleetctl/internal/comms"
 	"github.com/metux/starfleetctl/internal/modelproxy"
 	"github.com/metux/starfleetctl/internal/shipnames"
+	"golang.org/x/sys/unix"
 )
 
 const runUsage = `starfleetctl run [flags...] [-- <args...>]
@@ -387,8 +388,8 @@ func isTerminalFile(file *os.File) bool {
 	if file == nil {
 		return false
 	}
-	info, err := file.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
+	_, err := unix.IoctlGetTermios(int(file.Fd()), unix.TCGETS)
+	return err == nil
 }
 
 func traceClientProcessExit(shipID, startID string, started time.Time, cmd *exec.Cmd, runErr error) {
