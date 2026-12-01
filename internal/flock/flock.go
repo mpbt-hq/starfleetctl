@@ -8,8 +8,7 @@
 // It mirrors bash's `flock -w <secs>` (LOCK_EX|LOCK_NB in a polling loop with
 // a deadline) and, when a holder label is supplied, records the current
 // holder into the lock file and clears it again on release — so a crashed
-// process can never leave a stale holder behind for the next waiter to
-// misreport.
+// process can never leave a stale holder for the next waiter to misreport.
 //
 // Before this package existed, six near-identical lockHandle + lock()
 // implementations lived in comms/prclaim/dashboard/sop/shipnames/
@@ -35,33 +34,66 @@ type Options struct {
 	// acquisition and truncated away on Close, so a crash can't leave a stale
 	// holder for the next waiter to misreport.
 	HolderLabel string
+	// Caller identifies the operation acquiring the lock. When non-empty,
+	// acquisition wait and hold duration are written to stderr.
+	Caller string
 }
 
 // Handle is a held exclusive lock. Call Close to release it.
 type Handle struct {
-	f *os.File
+	f           *os.File
+	path        string
+	caller      string
+	pid         int
+	acquiredAt  time.Time
+	waitDuration time.Duration
 }
 
-// Close releases the lock (unlocking then closing the fd) and, if a holder
-// label was recorded on acquisition, clears the holder file so it can't be
-// mistaken for a live holder by a later waiter.
+// Close clears holder metadata while still holding the lock, then releases
+// and closes the file. Clearing before unlock prevents a new holder's
+// metadata from being truncated by the previous holder.
 func (h *Handle) Close() error {
 	if h == nil || h.f == nil {
 		return nil
 	}
-	_ = syscall.Flock(int(h.f.Fd()), syscall.LOCK_UN)
-	_ = h.f.Truncate(0)
-	err := h.f.Close()
+
+	f := h.f
+	held := time.Since(h.acquiredAt)
+	var firstErr error
+	if err := f.Truncate(0); err != nil {
+		firstErr = err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if err := f.Close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	h.f = nil
-	return err
+
+	if h.caller != "" {
+		fmt.Fprintf(os.Stderr,
+			"starfleet-lock at=%s event=release path=%q pid=%d caller=%q wait=%s held=%s status=%s\n",
+			time.Now().Format(time.RFC3339Nano), h.path, h.pid, h.caller,
+			h.waitDuration, held, lockStatus(firstErr))
+	}
+	return firstErr
 }
 
-// Lock acquires an exclusive advisory lock on path. It polls with
+func lockStatus(err error) string {
+	if err != nil {
+		return fmt.Sprintf("error=%q", err.Error())
+	}
+	return "ok"
+}
+
+// Lock acquires an exclusive advisory file lock on path. It polls with
 // LOCK_EX|LOCK_NB until acquired or Options.Timeout elapses (when Timeout is
 // zero it blocks until acquired). On timeout it reports the current holder
 // content (best-effort) in the error so the caller can surface who is
 // holding the lock.
 func Lock(path string, opts Options) (*Handle, error) {
+	started := time.Now()
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, err
@@ -90,11 +122,21 @@ func Lock(path string, opts Options) (*Handle, error) {
 		time.Sleep(200 * time.Millisecond)
 	}
 
+	wait := time.Since(started)
 	if opts.HolderLabel != "" {
-		holder := fmt.Sprintf("pid=%d user=%s cmd=%s\n", os.Getpid(), os.Getenv("USER"), opts.HolderLabel)
+		holder := fmt.Sprintf("pid=%d user=%s cmd=%s caller=%q\n",
+			os.Getpid(), os.Getenv("USER"), opts.HolderLabel, opts.Caller)
 		_ = f.Truncate(0)
 		_, _ = f.WriteAt([]byte(holder), 0)
 	}
-
-	return &Handle{f: f}, nil
+	h := &Handle{
+		f: f, path: path, caller: opts.Caller, pid: os.Getpid(),
+		acquiredAt: time.Now(), waitDuration: wait,
+	}
+	if h.caller != "" {
+		fmt.Fprintf(os.Stderr,
+			"starfleet-lock at=%s event=acquire path=%q pid=%d caller=%q wait=%s status=ok\n",
+			time.Now().Format(time.RFC3339Nano), h.path, h.pid, h.caller, h.waitDuration)
+	}
+	return h, nil
 }
