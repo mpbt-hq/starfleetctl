@@ -40,6 +40,29 @@ func MaxListLimit() int { return maxLimit }
 
 var dbPathCache string
 
+func startupTraceBegin(phase string) time.Time {
+	started := time.Now()
+	startID := os.Getenv("STARFLEET_START_ID")
+	if startID != "" {
+		fmt.Fprintf(os.Stderr, "starfleet-startup at=%s start_id=%q ship=%q pid=%d phase=%q event=begin\n",
+			time.Now().UTC().Format(time.RFC3339Nano), startID, os.Getenv("STARFLEET_SHIP_ID"), os.Getpid(), phase)
+	}
+	return started
+}
+
+func startupTraceEnd(phase string, started time.Time, err error) {
+	startID := os.Getenv("STARFLEET_START_ID")
+	if startID == "" {
+		return
+	}
+	status := "ok"
+	if err != nil {
+		status = "error"
+	}
+	fmt.Fprintf(os.Stderr, "starfleet-startup at=%s start_id=%q ship=%q pid=%d phase=%q event=end elapsed=%s status=%s\n",
+		time.Now().UTC().Format(time.RFC3339Nano), startID, os.Getenv("STARFLEET_SHIP_ID"), os.Getpid(), phase, time.Since(started), status)
+}
+
 // ListOpts filters the session list.
 type ListOpts struct {
 	Title string // match session title (ship name) exactly
@@ -99,19 +122,22 @@ func ResolveDBPath() (string, error) {
 	if dbPathCache != "" {
 		return dbPathCache, nil
 	}
+
 	// Explicit override wins (e.g. a custom --data dir or test harness).
 	if env := strings.TrimSpace(os.Getenv("OPENCODE_DATA_DIR")); env != "" {
-		if p, err := checkDB(filepath.Join(env, "opencode.db")); err == nil {
+		started := startupTraceBegin("session_db_path_override_stat")
+		p, err := checkDB(filepath.Join(env, "opencode.db"))
+		startupTraceEnd("session_db_path_override_stat", started, err)
+		if err == nil {
 			dbPathCache = p
 			return p, nil
 		}
 	}
-	if out, err := exec.Command("opencode", "db", "path").Output(); err == nil {
-		if p, err := checkDB(strings.TrimSpace(string(out))); err == nil {
-			dbPathCache = p
-			return p, nil
-		}
-	}
+
+	// OpenCode's default data location is deterministic. Check it before
+	// spawning the CLI: "opencode db path" initializes the full Node CLI and
+	// can add several seconds to every cold session lookup even when the DB
+	// already exists at the standard XDG location.
 	base := os.Getenv("XDG_DATA_HOME")
 	if base == "" {
 		home, err := os.UserHomeDir()
@@ -120,12 +146,31 @@ func ResolveDBPath() (string, error) {
 		}
 		base = filepath.Join(home, ".local", "share")
 	}
-	p, err := checkDB(filepath.Join(base, "opencode", "opencode.db"))
-	if err != nil {
-		return "", fmt.Errorf("ocsessions: opencode database not found: %w", err)
+	defaultPath := filepath.Join(base, "opencode", "opencode.db")
+	started := startupTraceBegin("session_db_path_default_stat")
+	p, defaultErr := checkDB(defaultPath)
+	startupTraceEnd("session_db_path_default_stat", started, defaultErr)
+	if defaultErr == nil {
+		dbPathCache = p
+		return p, nil
 	}
-	dbPathCache = p
-	return p, nil
+
+	// Preserve support for non-standard locations understood by the OpenCode
+	// CLI when no database exists at the normal XDG path.
+	started = startupTraceBegin("session_db_path_cli")
+	out, cliErr := exec.Command("opencode", "db", "path").Output()
+	startupTraceEnd("session_db_path_cli", started, cliErr)
+	if cliErr == nil {
+		started = startupTraceBegin("session_db_path_cli_stat")
+		p, err := checkDB(strings.TrimSpace(string(out)))
+		startupTraceEnd("session_db_path_cli_stat", started, err)
+		if err == nil {
+			dbPathCache = p
+			return p, nil
+		}
+	}
+
+	return "", fmt.Errorf("ocsessions: opencode database not found: %w", defaultErr)
 }
 
 // checkDB verifies that p exists and is a regular file.
@@ -326,7 +371,9 @@ func query(db, sql string) ([]map[string]any, error) {
 	cmd := exec.CommandContext(ctx, "sqlite3", "-readonly", "-json", db, sql)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
+	started := startupTraceBegin("session_sqlite_query")
 	out, err := cmd.Output()
+	startupTraceEnd("session_sqlite_query", started, err)
 	if err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {

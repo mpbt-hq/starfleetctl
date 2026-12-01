@@ -11,6 +11,81 @@ import (
 	"testing"
 )
 
+func TestResolveDBPathPrefersExistingXDGDatabase(t *testing.T) {
+	root := t.TempDir()
+	dataHome := filepath.Join(root, "data")
+	db := filepath.Join(dataHome, "opencode", "opencode.db")
+	if err := os.MkdirAll(filepath.Dir(db), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(db, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(root, "opencode-called")
+	script := filepath.Join(binDir, "opencode")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n: > "+marker+"\necho "+db+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("OPENCODE_DATA_DIR", "")
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("HOME", root)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	dbPathCache = ""
+	t.Cleanup(func() { dbPathCache = "" })
+
+	got, err := ResolveDBPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != db {
+		t.Fatalf("ResolveDBPath() = %q, want %q", got, db)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("opencode db path was invoked despite an existing XDG database (stat err: %v)", err)
+	}
+}
+
+func TestResolveDBPathFallsBackToOpenCodeCLI(t *testing.T) {
+	root := t.TempDir()
+	dataHome := filepath.Join(root, "data")
+	db := filepath.Join(root, "custom", "opencode.db")
+	if err := os.MkdirAll(filepath.Dir(db), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(db, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(binDir, "opencode")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho "+db+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("OPENCODE_DATA_DIR", "")
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("HOME", root)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	dbPathCache = ""
+	t.Cleanup(func() { dbPathCache = "" })
+
+	got, err := ResolveDBPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != db {
+		t.Fatalf("ResolveDBPath() = %q, want CLI path %q", got, db)
+	}
+}
+
 func TestValidToken(t *testing.T) {
 	good := []string{"ses_04c828f38ffefmfeMvGa4U3VcF", "msg_fb7aa3bf4001plKpLP9HehliiM", "aB_9-Z"}
 	for _, s := range good {
