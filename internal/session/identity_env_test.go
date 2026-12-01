@@ -19,7 +19,7 @@ func TestShipProcessEnvDefiantStartsVoyager(t *testing.T) {
 		"STARFLEET_BUS_DIR=/tmp/fleet-bus",
 		"STARFLEET_START_ID=parent-start",
 	}
-	got := shipProcessEnv(base, "Voyager", "ship", "Enterprise", "background", "scout")
+	got := shipProcessEnv(base, "Voyager", "ship", "Enterprise", "background", "scout", "child-start")
 	values := map[string][]string{}
 	for _, kv := range got {
 		k, v, ok := strings.Cut(kv, "=")
@@ -34,9 +34,7 @@ func TestShipProcessEnvDefiantStartsVoyager(t *testing.T) {
 		"STARFLEET_LAUNCH_TYPE": "background",
 		"STARFLEET_CLASS": "scout",
 		"STARFLEET_BUS_DIR": "/tmp/fleet-bus",
-	}
-	if len(values["STARFLEET_START_ID"]) != 0 {
-		t.Errorf("inherited startup trace ID leaked: %v", values["STARFLEET_START_ID"])
+		"STARFLEET_START_ID": "child-start",
 	}
 	for key, value := range want {
 		if len(values[key]) != 1 || values[key][0] != value {
@@ -53,7 +51,7 @@ func TestShipProcessEnvClearsStaleOptionalIdentity(t *testing.T) {
 		"STARFLEET_ROLE=ship",
 		"STARFLEET_LAUNCH_TYPE=background",
 	}
-	got := shipProcessEnv(base, "Enterprise", "flagship", "", "terminal", "")
+	got := shipProcessEnv(base, "Enterprise", "flagship", "", "terminal", "", "flagship-start")
 	for _, kv := range got {
 		if strings.HasPrefix(kv, "STARFLEET_TARGET=") || strings.HasPrefix(kv, "STARFLEET_CLASS=") {
 			t.Errorf("stale optional identity leaked: %s", kv)
