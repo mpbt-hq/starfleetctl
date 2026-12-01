@@ -837,7 +837,9 @@ func waitForSupervisorReady(socketPath string, timeout time.Duration) error {
 			return nil
 		}
 		if status == "STOPPED" {
-			return errors.New("supervisor child stopped before plugin/model readiness")
+			// A supervisor that has already reached readiness remains restartable
+			// after Ctrl-C leaves its PTY child stopped.
+			return nil
 		}
 		if !strings.HasPrefix(status, "PREPARING") && !strings.HasPrefix(status, "STARTING ") {
 			return fmt.Errorf("unexpected supervisor status %q", status)

@@ -29,21 +29,35 @@ func startRestartTestSupervisor(t *testing.T, root, shipID, response string) (<-
 	commands := make(chan string, 1)
 	errors := make(chan error, 1)
 	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				errors <- err
+				return
+			}
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			line, err := bufio.NewReader(conn).ReadString('\n')
+			if err != nil {
+				_ = conn.Close()
+				errors <- err
+				return
+			}
+			command := strings.TrimSpace(line)
+			if command == "STATUS" {
+				_, err = fmt.Fprintln(conn, "RUNNING pid=123 model=meta-model/test-model")
+				_ = conn.Close()
+				if err != nil {
+					errors <- err
+					return
+				}
+				continue
+			}
+			commands <- command
+			_, err = fmt.Fprintln(conn, response)
+			_ = conn.Close()
 			errors <- err
 			return
 		}
-		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-		line, err := bufio.NewReader(conn).ReadString('\n')
-		if err != nil {
-			errors <- err
-			return
-		}
-		commands <- strings.TrimSpace(line)
-		_, err = fmt.Fprintln(conn, response)
-		errors <- err
 	}()
 	return commands, errors
 }
