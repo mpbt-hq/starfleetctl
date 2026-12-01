@@ -272,17 +272,27 @@ func RunCmd(root string, args []string) (exitCode int) {
 		})
 	}
 
-	// Build env vars for client
+	// Build env vars for client.
+	envStarted := time.Now()
+	startupTraceEvent(shipID, startID, "run_client_env", "begin", 0, nil)
 	env := runClientEnv(shipID, role, root, client)
+	startupTraceEvent(shipID, startID, "run_client_env", "end", time.Since(envStarted), nil)
 
 	prepareCompleted = true
 	startupTraceEnd(shipID, startID, "run_prepare", runStarted, nil)
+	dispatchStarted := time.Now()
 	startupTraceEvent(shipID, startID, "client_dispatch", "begin", 0, nil)
 	if useExec {
-		return execClientDirect(root, client, shipID, systemPrompt, prompt, model, env, clientArgs, sessionID)
+		exitCode = execClientDirect(root, client, shipID, systemPrompt, prompt, model, env, clientArgs, sessionID)
+	} else {
+		exitCode = execClientTermctl(root, client, shipID, role, systemPrompt, prompt, model, env, clientArgs, sessionID)
 	}
-
-	return execClientTermctl(root, client, shipID, role, systemPrompt, prompt, model, env, clientArgs, sessionID)
+	var dispatchErr error
+	if exitCode != 0 {
+		dispatchErr = fmt.Errorf("client dispatch exited with status %d", exitCode)
+	}
+	startupTraceEvent(shipID, startID, "client_dispatch", "end", time.Since(dispatchStarted), dispatchErr)
+	return exitCode
 }
 
 // runClientEnv assembles the environment passed to a `run`-launched client.
