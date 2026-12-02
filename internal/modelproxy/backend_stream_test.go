@@ -359,3 +359,11 @@ func TestForwardChatStreamBackendHandlesFailedStrategyStreamOpen(t *testing.T) {
 		t.Fatalf("first calls=%d fallback calls=%d status=%d body=%s", firstCalls.Load(), fallbackCalls.Load(), recorder.Code, response)
 	}
 }
+
+
+func TestStreamProviderErrorTreatsPrematureEOFAsRetryable(t *testing.T) {
+	providerErr := streamProviderError(io.EOF)
+	if providerErr.Kind != ProviderErrorUnavailable || !providerErr.Retryable {
+		t.Fatalf("streamProviderError(io.EOF) = %+v, want retryable unavailable error", providerErr)
+	}
+}
