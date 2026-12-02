@@ -181,6 +181,7 @@ func waitRetry(ctx context.Context, delay time.Duration) error {
 const (
 	streamRetryStateOpen uint32 = iota
 	streamRetryStateRetrying
+	streamRetryStateAttemptStarted
 	streamRetryStateCommitted
 )
 
@@ -217,10 +218,6 @@ func (s *retryingEventStream) committed() bool {
 
 func (s *retryingEventStream) beginRetry() bool {
 	return s.commitState.CompareAndSwap(streamRetryStateOpen, streamRetryStateRetrying)
-}
-
-func (s *retryingEventStream) endRetry() {
-	s.commitState.CompareAndSwap(streamRetryStateRetrying, streamRetryStateOpen)
 }
 
 func (s *retryingEventStream) Close() error {
@@ -297,7 +294,6 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 		case StreamFailed:
 			if s.invocation.ReplaySafe && typed.Error.Retryable && s.attempts < s.maxAttempts && s.beginRetry() {
 				retryErr, providerErr := s.retry(typed.Error)
-				s.endRetry()
 				if retryErr == nil {
 					continue
 				}
@@ -357,7 +353,7 @@ func (s *retryingEventStream) retry(failure ProviderError) (error, *ProviderErro
 			}
 			return err, nil
 		}
-		if s.commitState.Load() != streamRetryStateRetrying {
+		if !s.commitState.CompareAndSwap(streamRetryStateRetrying, streamRetryStateAttemptStarted) {
 			return nil, &lastProviderErr
 		}
 		s.attempts++
@@ -365,6 +361,7 @@ func (s *retryingEventStream) retry(failure ProviderError) (error, *ProviderErro
 		if err == nil {
 			s.current = stream
 			s.preContent = nil
+			s.commitState.CompareAndSwap(streamRetryStateAttemptStarted, streamRetryStateOpen)
 			return nil, nil
 		}
 		providerErr, ok := IsProviderError(err)
@@ -373,6 +370,9 @@ func (s *retryingEventStream) retry(failure ProviderError) (error, *ProviderErro
 		}
 		lastProviderErr = providerErr
 		if !providerErr.Retryable || s.attempts >= s.maxAttempts {
+			return nil, &lastProviderErr
+		}
+		if !s.commitState.CompareAndSwap(streamRetryStateAttemptStarted, streamRetryStateRetrying) {
 			return nil, &lastProviderErr
 		}
 	}
