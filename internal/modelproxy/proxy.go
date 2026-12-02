@@ -279,6 +279,24 @@ func (rw *responseRecorder) Unwrap() http.ResponseWriter {
 	return rw.ResponseWriter
 }
 
+func (rw *responseRecorder) Flush() {
+	if flusher, ok := rw.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (rw *responseRecorder) FlushError() error {
+	if flusher, ok := rw.ResponseWriter.(interface{ FlushError() error }); ok {
+		return flusher.FlushError()
+	}
+	if flusher, ok := rw.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+		return nil
+	}
+	return http.ErrNotSupported
+}
+
+
 func (p *Proxy) logf(format string, args ...any) {
 	p.logger.Printf("[model-proxy] "+format, args...)
 }

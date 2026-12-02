@@ -15,6 +15,11 @@ import (
 	"time"
 )
 
+type backendStreamRecvResult struct {
+	event StreamEvent
+	err   error
+}
+
 func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request, prov *Provider, model string, body []byte, ship, requestedModel string, effectiveLimit int, sessionID string) {
 	inv, streaming, err := decodeOpenAIChatRequest(body)
 	if err != nil {
@@ -44,7 +49,7 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 		if maxAttempts < 1 {
 			maxAttempts = 1
 		}
-		if p.getStrategyForModel(requestedModel) != nil && maxAttempts < 2 {
+		if maxAttempts < 2 {
 			maxAttempts = 2
 		}
 		streamProvider := prov
@@ -54,7 +59,10 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 			MaxDelay: 30 * time.Second,
 			MaxBufferedEvents: 64,
 			ShouldRetry: func(providerErr ProviderError) bool {
-				return providerHTTPStatus(providerErr) == http.StatusNotFound || upstreamFaultText(providerErr.Message) || retryableErrorText(providerErr.Message)
+				if p.getStrategyForModel(requestedModel) != nil && isBackendStreamInterruption(providerErr) {
+					return false
+				}
+				return providerErr.Retryable || providerHTTPStatus(providerErr) == http.StatusNotFound || upstreamFaultText(providerErr.Message) || retryableErrorText(providerErr.Message) || isDegradedFunctionError(providerErr.Message)
 			},
 			OnRetry: func(_ int, providerErr ProviderError) {
 				retries++
@@ -150,190 +158,273 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 		}
 	}
 
-	for {
-		event, recvErr := stream.Recv()
-		if recvErr != nil {
-			if r.Context().Err() != nil {
-				finish(true, r.Context().Err())
-				closeBackendEventStream(stream)
-				return
+	recvCh := make(chan backendStreamRecvResult, 1)
+	startRecv := func() {
+		current := stream
+		go func() {
+			event, recvErr := current.Recv()
+			select {
+			case recvCh <- backendStreamRecvResult{event: event, err: recvErr}:
+			case <-r.Context().Done():
 			}
-			providerErr := streamProviderError(recvErr)
-			if !sawContent {
-				if ok, failoverErr := p.tryBackendStreamFailover(w, &prov, &model, &inv, requestedModel, sessionID, ship, &effectiveLimit, &retries, &stream, startTime, providerErr, openStream); ok {
-					preContent = nil
-					usage = nil
-					started = StreamStarted{Model: model}
-					continue
-				} else if failoverErr != nil {
-					providerErr = streamProviderError(failoverErr)
-				}
-			}
-			if !sawContent {
-				if !holdBackendSaturation(w, r, stream, prov, &headersWritten, flusher, providerErr) {
-					failure := r.Context().Err()
-					if failure == nil {
-						failure = errors.New("SSE saturation hold interrupted")
-					}
-					finish(true, failure)
-					closeBackendEventStream(stream)
-					return
-				}
-				if err := flushPreContent(); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
-					return
-				}
-			}
-			if err := writeBackendStreamFailure(writeJSON, providerErr, StreamFrameMetadata{}); err != nil {
-				finish(true, err)
-				closeBackendEventStream(stream)
-				return
-			}
-			if err := writeFrame(StreamFrameMetadata{}, []byte("[DONE]")); err != nil {
-				finish(true, err)
-				closeBackendEventStream(stream)
-				return
-			}
-			finish(true, recvErr)
-			closeBackendEventStream(stream)
-			return
-		}
+		}()
+	}
+	startRecv()
 
-		switch typed := event.(type) {
-		case StreamStarted:
-			started = typed
-			if !sawContent {
-				preContent = append(preContent, typed)
-			}
-		case StreamNotice:
-			if sawContent {
-				if err := writeBackendStreamNotice(writeJSON, typed); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
-					return
-				}
-			} else {
-				preContent = append(preContent, typed)
-			}
-		case StreamUsageUpdate:
-			usage = backendUsage(typed.Usage)
-			if sawContent {
-				if err := writeBackendStreamUsage(writeJSON, started, model, typed); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
-					return
-				}
-				usageSent = true
-			} else {
-				preContent = append(preContent, typed)
-			}
-		case StreamContentDelta:
-			p.clearSaturation(prov.ID)
-			if !sawContent {
-				sawContent = true
-				if err := flushPreContent(); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
-					return
-				}
-			}
-			if err := writeBackendStreamContent(writeJSON, started, model, typed); err != nil {
-				finish(true, err)
-				closeBackendEventStream(stream)
-				return
-			}
-		case StreamToolCallDelta:
-			p.clearSaturation(prov.ID)
-			if !sawContent {
-				sawContent = true
-				if err := flushPreContent(); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
-					return
-				}
-			}
-			if err := writeBackendStreamToolCall(writeJSON, started, model, typed); err != nil {
-				finish(true, err)
-				closeBackendEventStream(stream)
-				return
-			}
-		case StreamFailed:
-			if !sawContent {
-				if ok, failoverErr := p.tryBackendStreamFailover(w, &prov, &model, &inv, requestedModel, sessionID, ship, &effectiveLimit, &retries, &stream, startTime, typed.Error, openStream); ok {
-					preContent = nil
-					usage = nil
-					started = StreamStarted{Model: model}
-					continue
-				} else if failoverErr != nil {
-					typed.Error = streamProviderError(failoverErr)
-				}
-			}
-			if !sawContent {
-				if !holdBackendSaturation(w, r, stream, prov, &headersWritten, flusher, typed.Error) {
-					failure := r.Context().Err()
-					if failure == nil {
-						failure = errors.New("SSE saturation hold interrupted")
-					}
-					finish(true, failure)
-					closeBackendEventStream(stream)
-					return
-				}
-				if err := flushPreContent(); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
-					return
-				}
-			}
-			if err := writeBackendStreamFailure(writeJSON, typed.Error, typed.Frame); err != nil {
-				finish(true, err)
-				closeBackendEventStream(stream)
-				return
-			}
-			if err := writeFrame(StreamFrameMetadata{}, []byte("[DONE]")); err != nil {
-				finish(true, err)
-				closeBackendEventStream(stream)
-				return
-			}
-			finish(true, typed.Error)
-			closeBackendEventStream(stream)
-			return
-		case StreamCompleted:
-			p.clearSaturation(prov.ID)
-			if usage == nil {
-				usage = backendUsage(typed.Usage)
-			}
-			if err := flushPreContent(); err != nil {
-				finish(true, err)
-				closeBackendEventStream(stream)
-				return
-			}
-			if usageSent {
-				typed.Usage = TokenUsage{}
-			}
-			completionFrame := typed.Frame
-			typed.Frame = StreamFrameMetadata{}
-			if err := writeBackendStreamCompleted(writeJSON, started, model, typed); err != nil {
-				finish(true, err)
-				closeBackendEventStream(stream)
-				return
-			}
-			if err := writeFrame(completionFrame, []byte("[DONE]")); err != nil {
-				finish(true, err)
-				closeBackendEventStream(stream)
-				return
-			}
-			finish(false, nil)
-			closeBackendEventStream(stream)
-			return
+	keepaliveTicker := time.NewTicker(3 * time.Second)
+	defer keepaliveTicker.Stop()
+	keepaliveC := keepaliveTicker.C
+	keepaliveActive := true
+	stopKeepalive := func() {
+		if keepaliveActive {
+			keepaliveTicker.Stop()
+			keepaliveActive = false
+			keepaliveC = nil
 		}
 	}
+	writeKeepalive := func() error {
+		commit()
+		return writeBackendSSEComment(w, flusher, &headersWritten)
+	}
+
+	for {
+		select {
+		case <-r.Context().Done():
+			stopKeepalive()
+			finish(true, r.Context().Err())
+			closeBackendEventStream(stream)
+			return
+		case <-keepaliveC:
+			if !sawContent {
+				if err := writeKeepalive(); err != nil {
+					stopKeepalive()
+					finish(true, err)
+					closeBackendEventStream(stream)
+					return
+				}
+			} else {
+				stopKeepalive()
+			}
+		case result := <-recvCh:
+			event, recvErr := result.event, result.err
+			if recvErr != nil {
+				if r.Context().Err() != nil {
+					stopKeepalive()
+					finish(true, r.Context().Err())
+					closeBackendEventStream(stream)
+					return
+				}
+				providerErr := streamProviderError(recvErr)
+				if !sawContent && !headersWritten {
+					if ok, failoverErr := p.tryBackendStreamFailover(w, &prov, &model, &inv, requestedModel, sessionID, ship, &effectiveLimit, &retries, &stream, startTime, providerErr, openStream); ok {
+						preContent = nil
+						usage = nil
+						started = StreamStarted{Model: model}
+						startRecv()
+						continue
+					} else if failoverErr != nil {
+						providerErr = streamProviderError(failoverErr)
+					}
+				}
+				stopKeepalive()
+				if !sawContent {
+					if !holdBackendSaturation(w, r, stream, prov, &headersWritten, flusher, providerErr) {
+						failure := r.Context().Err()
+						if failure == nil {
+							failure = errors.New("SSE saturation hold interrupted")
+						}
+						finish(true, failure)
+						closeBackendEventStream(stream)
+						return
+					}
+					if err := flushPreContent(); err != nil {
+						finish(true, err)
+						closeBackendEventStream(stream)
+						return
+					}
+				}
+				if err := writeBackendStreamFailure(writeJSON, providerErr, StreamFrameMetadata{}); err != nil {
+					finish(true, err)
+					closeBackendEventStream(stream)
+					return
+				}
+				if err := writeFrame(StreamFrameMetadata{}, []byte("[DONE]")); err != nil {
+					finish(true, err)
+					closeBackendEventStream(stream)
+					return
+				}
+				finish(true, recvErr)
+				closeBackendEventStream(stream)
+				return
+			}
+
+			switch typed := event.(type) {
+			case StreamStarted:
+				started = typed
+				if !sawContent {
+					preContent = append(preContent, typed)
+				}
+				startRecv()
+			case StreamNotice:
+				if sawContent {
+					if err := writeBackendStreamNotice(writeJSON, typed); err != nil {
+						stopKeepalive()
+						finish(true, err)
+						closeBackendEventStream(stream)
+						return
+					}
+				} else {
+					preContent = append(preContent, typed)
+				}
+				startRecv()
+			case StreamUsageUpdate:
+				usage = backendUsage(typed.Usage)
+				if sawContent {
+					if err := writeBackendStreamUsage(writeJSON, started, model, typed); err != nil {
+						stopKeepalive()
+						finish(true, err)
+						closeBackendEventStream(stream)
+						return
+					}
+					usageSent = true
+				} else {
+					preContent = append(preContent, typed)
+				}
+				startRecv()
+			case StreamContentDelta:
+				stopKeepalive()
+				p.clearSaturation(prov.ID)
+				if !sawContent {
+					sawContent = true
+					if err := flushPreContent(); err != nil {
+						finish(true, err)
+						closeBackendEventStream(stream)
+						return
+					}
+				}
+				if err := writeBackendStreamContent(writeJSON, started, model, typed); err != nil {
+					finish(true, err)
+					closeBackendEventStream(stream)
+					return
+				}
+				startRecv()
+			case StreamToolCallDelta:
+				stopKeepalive()
+				p.clearSaturation(prov.ID)
+				if !sawContent {
+					sawContent = true
+					if err := flushPreContent(); err != nil {
+						finish(true, err)
+						closeBackendEventStream(stream)
+						return
+					}
+				}
+				if err := writeBackendStreamToolCall(writeJSON, started, model, typed); err != nil {
+					finish(true, err)
+					closeBackendEventStream(stream)
+					return
+				}
+				startRecv()
+			case StreamFailed:
+				if !sawContent && !headersWritten {
+					if ok, failoverErr := p.tryBackendStreamFailover(w, &prov, &model, &inv, requestedModel, sessionID, ship, &effectiveLimit, &retries, &stream, startTime, typed.Error, openStream); ok {
+						preContent = nil
+						usage = nil
+						started = StreamStarted{Model: model}
+						startRecv()
+						continue
+					} else if failoverErr != nil {
+						typed.Error = streamProviderError(failoverErr)
+					}
+				}
+				stopKeepalive()
+				if !sawContent {
+					if !holdBackendSaturation(w, r, stream, prov, &headersWritten, flusher, typed.Error) {
+						failure := r.Context().Err()
+						if failure == nil {
+							failure = errors.New("SSE saturation hold interrupted")
+						}
+						finish(true, failure)
+						closeBackendEventStream(stream)
+						return
+					}
+					if err := flushPreContent(); err != nil {
+						finish(true, err)
+						closeBackendEventStream(stream)
+						return
+					}
+				}
+				if err := writeBackendStreamFailure(writeJSON, typed.Error, typed.Frame); err != nil {
+					finish(true, err)
+					closeBackendEventStream(stream)
+					return
+				}
+				if err := writeFrame(StreamFrameMetadata{}, []byte("[DONE]")); err != nil {
+					finish(true, err)
+					closeBackendEventStream(stream)
+					return
+				}
+				finish(true, typed.Error)
+				closeBackendEventStream(stream)
+				return
+			case StreamCompleted:
+				stopKeepalive()
+				p.clearSaturation(prov.ID)
+				if usage == nil {
+					usage = backendUsage(typed.Usage)
+				}
+				if err := flushPreContent(); err != nil {
+					finish(true, err)
+					closeBackendEventStream(stream)
+					return
+				}
+				if usageSent {
+					typed.Usage = TokenUsage{}
+				}
+				completionFrame := typed.Frame
+				typed.Frame = StreamFrameMetadata{}
+				if err := writeBackendStreamCompleted(writeJSON, started, model, typed); err != nil {
+					finish(true, err)
+					closeBackendEventStream(stream)
+					return
+				}
+				if err := writeFrame(completionFrame, []byte("[DONE]")); err != nil {
+					finish(true, err)
+					closeBackendEventStream(stream)
+					return
+				}
+				finish(false, nil)
+				closeBackendEventStream(stream)
+				return
+			default:
+				startRecv()
+			}
+		}
+	}
+
 }
 
 func closeBackendEventStream(stream EventStream) {
 	if stream != nil {
 		_ = stream.Close()
 	}
+}
+
+func isBackendStreamInterruption(providerErr ProviderError) bool {
+	message := strings.ToLower(providerErr.Message)
+	for _, fragment := range []string{
+		"stream ended before [done]", "read provider stream", "unexpected eof",
+		"connection reset", "broken pipe", "stream interrupted",
+	} {
+		if strings.Contains(message, fragment) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDegradedFunctionError(message string) bool {
+	return strings.Contains(strings.ToLower(message), "degraded function cannot be invoked")
 }
 
 func streamProviderError(err error) ProviderError {
@@ -399,11 +490,36 @@ func backendUsage(value TokenUsage) *Usage {
 	return &Usage{PromptTokens: value.InputTokens, CompletionTokens: value.OutputTokens}
 }
 
+func flushBackendResponse(w http.ResponseWriter, flusher http.Flusher) {
+	if flusher != nil {
+		flusher.Flush()
+		return
+	}
+	_ = http.NewResponseController(w).Flush()
+}
+
+func writeBackendSSEComment(w http.ResponseWriter, flusher http.Flusher, headersWritten *bool) error {
+	if !*headersWritten {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.Header().Del("Content-Length")
+		w.WriteHeader(http.StatusOK)
+		*headersWritten = true
+	}
+	if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+		return err
+	}
+	flushBackendResponse(w, flusher)
+	return nil
+}
+
 func writeBackendSSEFrame(w http.ResponseWriter, flusher http.Flusher, headersWritten *bool, frame StreamFrameMetadata, payload []byte) error {
 	if !*headersWritten {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("X-Accel-Buffering", "no")
+		w.Header().Del("Content-Length")
 		w.WriteHeader(http.StatusOK)
 		*headersWritten = true
 	}
@@ -432,9 +548,7 @@ func writeBackendSSEFrame(w http.ResponseWriter, flusher http.Flusher, headersWr
 	if _, err := io.WriteString(w, "data: "+string(payload)+"\n\n"); err != nil {
 		return err
 	}
-	if flusher != nil {
-		flusher.Flush()
-	}
+	flushBackendResponse(w, flusher)
 	return nil
 }
 
@@ -550,6 +664,13 @@ func writeBackendStreamFailure(writeJSON func(StreamFrameMetadata, any) error, p
 }
 
 func backendProviderErrorObject(providerErr ProviderError) map[string]any {
+	if isBackendStreamInterruption(providerErr) && providerErr.Metadata["provider_code"] == "" {
+		if providerErr.Metadata == nil {
+			providerErr.Metadata = make(map[string]string)
+		}
+		providerErr.Metadata["provider_type"] = "server_error"
+		providerErr.Metadata["provider_code"] = "stream_interrupted"
+	}
 	message := providerErr.Message
 	if message == "" {
 		message = providerErr.Error()
@@ -623,15 +744,14 @@ func holdBackendSaturation(w http.ResponseWriter, r *http.Request, stream EventS
 				w.Header().Set("Content-Type", "text/event-stream")
 				w.Header().Set("Cache-Control", "no-cache")
 				w.Header().Set("X-Accel-Buffering", "no")
+				w.Header().Del("Content-Length")
 				w.WriteHeader(http.StatusOK)
 				*headersWritten = true
 			}
 			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
 				return false
 			}
-			if flusher != nil {
-				flusher.Flush()
-			}
+			flushBackendResponse(w, flusher)
 		}
 	}
 }

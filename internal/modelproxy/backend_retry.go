@@ -129,7 +129,10 @@ func (b *retryBackend) openStream(ctx context.Context, inv Invocation, maxAttemp
 }
 
 func shouldRetryProviderError(policy RetryPolicy, providerErr ProviderError) bool {
-	return providerErr.Retryable || (policy.ShouldRetry != nil && policy.ShouldRetry(providerErr))
+	if policy.ShouldRetry != nil {
+		return policy.ShouldRetry(providerErr)
+	}
+	return providerErr.Retryable
 }
 
 func retryDelay(policy RetryPolicy, attempt int, providerErr ProviderError) time.Duration {
@@ -265,6 +268,23 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 
 		event, err := s.current.Recv()
 		if err != nil {
+			providerErr := streamProviderError(err)
+			if s.invocation.ReplaySafe && !s.committed() && shouldRetryProviderError(s.policy, providerErr) &&
+				s.attempts < s.maxAttempts && s.beginRetry() {
+				retryErr, retryProviderErr := s.retry(providerErr)
+				if retryErr == nil {
+					continue
+				}
+				s.terminal = true
+				if retryProviderErr != nil {
+					s.queuePreContent(StreamFailed{Error: *retryProviderErr}, true)
+					continue
+				}
+				s.pending = append(s.pending, s.preContent...)
+				s.preContent = nil
+				s.pendingErr = retryErr
+				continue
+			}
 			s.terminal = true
 			s.pending = append(s.pending, s.preContent...)
 			s.preContent = nil
