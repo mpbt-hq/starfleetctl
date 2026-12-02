@@ -322,8 +322,18 @@ type openAIImageURL struct {
 }
 
 type openAITool struct {
-	Type     string              `json:"type"`
-	Function openAIToolDefinition `json:"function"`
+	Type       string              `json:"type"`
+	Function   openAIToolDefinition `json:"function"`
+	Extensions ExtensionBag        `json:"-"`
+}
+
+func (t openAITool) MarshalJSON() ([]byte, error) {
+	type plain openAITool
+	body, err := json.Marshal(plain(t))
+	if err != nil {
+		return nil, err
+	}
+	return mergeOpenAIExtensionObject(body, t.Extensions)
 }
 
 type openAIToolDefinition struct {
@@ -495,9 +505,16 @@ func openAIRequest(inv Invocation, stream bool) (openAIChatRequest, error) {
 		out.Messages = append(out.Messages, wire)
 	}
 	for _, tool := range inv.Tools {
+		typeName := tool.Type
+		if typeName == "" {
+			typeName = "function"
+		}
 		out.Tools = append(out.Tools, openAITool{
-			Type: "function",
-			Function: openAIToolDefinition{Name: tool.Name, Description: tool.Description, Parameters: tool.Parameters, Extensions: tool.Extensions},
+			Type: typeName, Extensions: tool.ToolExtensions,
+			Function: openAIToolDefinition{
+				Name: tool.Name, Description: tool.Description, Parameters: tool.Parameters,
+				Extensions: tool.Extensions,
+			},
 		})
 	}
 	return out, nil
@@ -516,6 +533,11 @@ func encodeOpenAIInputParts(parts []InputPart) (any, error) {
 		case PartText:
 			encoded = append(encoded, openAIContentPart{Type: "text", Text: part.Text, Extensions: part.Extensions})
 		case PartImage:
+			if extensionImageURL, ok := part.Extensions[ExtensionNamespaceOpenAICompatible]["image_url"]; ok {
+				encoded = append(encoded, openAIContentPart{Type: "image_url", Extensions: part.Extensions})
+				_ = extensionImageURL
+				continue
+			}
 			imageURL := part.URI
 			if imageURL == "" && len(part.Data) > 0 && part.MIMEType != "" {
 				imageURL = "data:" + part.MIMEType + ";base64," + base64.StdEncoding.EncodeToString(part.Data)
