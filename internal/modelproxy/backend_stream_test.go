@@ -375,7 +375,7 @@ func TestForwardChatStreamBackendEmitsUsageOnlyOnce(t *testing.T) {
 		StreamStarted{ID: "response", Model: "upstream-model"},
 		StreamContentDelta{Index: 0, Part: ResponsePart{Kind: PartText, Text: "hello"}},
 		StreamUsageUpdate{Usage: usage},
-		StreamCompleted{FinishReason: "stop", Usage: usage, Choices: []StreamChoiceCompletion{{Index: 0, FinishReason: "stop"}}},
+		StreamCompleted{FinishReason: "stop", Usage: usage, Frame: StreamFrameMetadata{Event: "done", ID: "done-id", Retry: "1000"}, Choices: []StreamChoiceCompletion{{Index: 0, FinishReason: "stop"}}},
 	}}}
 	provider := &Provider{ID: "test"}
 	proxy := newStreamTestProxy(backend, provider)
@@ -384,5 +384,8 @@ func TestForwardChatStreamBackendEmitsUsageOnlyOnce(t *testing.T) {
 	response := recorder.Body.String()
 	if count := strings.Count(response, "\"usage\""); count != 1 {
 		t.Fatalf("stream emitted %d usage chunks, want one: %s", count, response)
+	}
+	if !strings.Contains(response, "event: done\nid: done-id\nretry: 1000\ndata: [DONE]") {
+		t.Fatalf("DONE frame metadata was not preserved: %s", response)
 	}
 }

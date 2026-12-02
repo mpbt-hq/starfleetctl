@@ -311,12 +311,14 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 			if usageSent {
 				typed.Usage = TokenUsage{}
 			}
+			completionFrame := typed.Frame
+			typed.Frame = StreamFrameMetadata{}
 			if err := writeBackendStreamCompleted(writeJSON, started, model, typed); err != nil {
 				finish(true, err)
 				closeBackendEventStream(stream)
 				return
 			}
-			if err := writeFrame(StreamFrameMetadata{}, []byte("[DONE]")); err != nil {
+			if err := writeFrame(completionFrame, []byte("[DONE]")); err != nil {
 				finish(true, err)
 				closeBackendEventStream(stream)
 				return
