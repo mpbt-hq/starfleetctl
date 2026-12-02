@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright © 2026 Enrico Weigelt, metux IT consult
+
+package modelproxy
+
+import (
+	"context"
+	"errors"
+	"io"
+	"testing"
+	"time"
+)
+
+type retryTestBackend struct {
+	modelsFn func(context.Context) (ModelCatalog, error)
+	invokeFn func(context.Context, Invocation) (BackendResponse, error)
+	streamFn func(context.Context, Invocation) (EventStream, error)
+}
+
+func (b *retryTestBackend) Models(ctx context.Context) (ModelCatalog, error) {
+	if b.modelsFn != nil {
+		return b.modelsFn(ctx)
+	}
+	return ModelCatalog{}, nil
+}
+
+func (b *retryTestBackend) Invoke(ctx context.Context, inv Invocation) (BackendResponse, error) {
+	if b.invokeFn != nil {
+		return b.invokeFn(ctx, inv)
+	}
+	return BackendResponse{}, nil
+}
+
+func (b *retryTestBackend) Stream(ctx context.Context, inv Invocation) (EventStream, error) {
+	if b.streamFn != nil {
+		return b.streamFn(ctx, inv)
+	}
+	return &retryTestEventStream{}, nil
+}
+
+type retryTestEventStream struct {
+	events []StreamEvent
+	index  int
+	closed bool
+}
+
+func (s *retryTestEventStream) Recv() (StreamEvent, error) {
+	if s.index >= len(s.events) {
+		return nil, io.EOF
+	}
+	event := s.events[s.index]
+	s.index++
+	return event, nil
+}
+
+func (s *retryTestEventStream) Close() error {
+	s.closed = true
+	return nil
+}
+
+func TestRetryMiddlewareRetriesModelsAndReplaySafeInvocations(t *testing.T) {
+	modelCalls := 0
+	invokeCalls := 0
+	backend := &retryTestBackend{
+		modelsFn: func(context.Context) (ModelCatalog, error) {
+			modelCalls++
+			if modelCalls == 1 {
+				return ModelCatalog{}, ProviderError{Kind: ProviderErrorUnavailable, Message: "temporarily unavailable", Retryable: true}
+			}
+			return ModelCatalog{Models: []BackendModel{{ID: "model-a"}}}, nil
+		},
+		invokeFn: func(context.Context, Invocation) (BackendResponse, error) {
+			invokeCalls++
+			if invokeCalls == 1 {
+				return BackendResponse{}, ProviderError{Kind: ProviderErrorUnavailable, Message: "temporary", Retryable: true}
+			}
+			return BackendResponse{ID: "response-1"}, nil
+		},
+	}
+	wrapped := WrapBackend(backend, RetryMiddleware(RetryPolicy{MaxAttempts: 2}))
+
+	catalog, err := wrapped.Models(context.Background())
+	if err != nil || len(catalog.Models) != 1 || modelCalls != 2 {
+		t.Fatalf("Models = %+v, %v; calls=%d", catalog, err, modelCalls)
+	}
+	if _, err := wrapped.Invoke(context.Background(), Invocation{}); err == nil || invokeCalls != 1 {
+		t.Fatalf("non-replay-safe Invoke calls=%d err=%v, want one attempt and error", invokeCalls, err)
+	}
+	response, err := wrapped.Invoke(context.Background(), Invocation{ReplaySafe: true})
+	if err != nil || response.ID != "response-1" || invokeCalls != 3 {
+		t.Fatalf("replay-safe Invoke = %+v, %v; calls=%d", response, err, invokeCalls)
+	}
+}
+
+func TestRetryMiddlewareRetriesStreamFailureBeforeContent(t *testing.T) {
+	streamCalls := 0
+	backend := &retryTestBackend{
+		streamFn: func(context.Context, Invocation) (EventStream, error) {
+			streamCalls++
+			if streamCalls == 1 {
+				return &retryTestEventStream{events: []StreamEvent{
+					StreamStarted{ID: "failed-attempt"},
+					StreamFailed{Error: ProviderError{Kind: ProviderErrorUnavailable, Message: "overloaded", Retryable: true}},
+				}}, nil
+			}
+			return &retryTestEventStream{events: []StreamEvent{
+				StreamStarted{ID: "successful-attempt"},
+				StreamContentDelta{Part: ResponsePart{Kind: PartText, Text: "hello"}},
+				StreamCompleted{FinishReason: "stop"},
+			}}, nil
+		},
+	}
+	wrapped := WrapBackend(backend, RetryMiddleware(RetryPolicy{MaxAttempts: 2}))
+	stream, err := wrapped.Stream(context.Background(), Invocation{ReplaySafe: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+
+	var events []StreamEvent
+	for {
+		event, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			t.Fatal(recvErr)
+		}
+		events = append(events, event)
+	}
+	if streamCalls != 2 || len(events) != 3 {
+		t.Fatalf("stream calls=%d events=%#v", streamCalls, events)
+	}
+	started, ok := events[0].(StreamStarted)
+	if !ok || started.ID != "successful-attempt" {
+		t.Fatalf("first visible event = %#v, want successful attempt start", events[0])
+	}
+	if _, ok := events[1].(StreamContentDelta); !ok {
+		t.Fatalf("second visible event = %#v, want content", events[1])
+	}
+	if _, ok := events[2].(StreamCompleted); !ok {
+		t.Fatalf("third visible event = %#v, want completion", events[2])
+	}
+}
+
+func TestRetryMiddlewareDoesNotRetryAfterStreamContent(t *testing.T) {
+	streamCalls := 0
+	backend := &retryTestBackend{
+		streamFn: func(context.Context, Invocation) (EventStream, error) {
+			streamCalls++
+			return &retryTestEventStream{events: []StreamEvent{
+				StreamStarted{ID: "attempt"},
+				StreamContentDelta{Part: ResponsePart{Kind: PartText, Text: "partial"}},
+				StreamFailed{Error: ProviderError{Kind: ProviderErrorUnavailable, Message: "interrupted", Retryable: true}},
+			}}, nil
+		},
+	}
+	wrapped := WrapBackend(backend, RetryMiddleware(RetryPolicy{MaxAttempts: 3}))
+	stream, err := wrapped.Stream(context.Background(), Invocation{ReplaySafe: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	for {
+		_, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			t.Fatal(recvErr)
+		}
+	}
+	if streamCalls != 1 {
+		t.Fatalf("stream calls = %d, want no retry after content", streamCalls)
+	}
+}
+
+func TestRetryMiddlewareDoesNotTreatStreamNoticeAsRetryPermission(t *testing.T) {
+	streamCalls := 0
+	backend := &retryTestBackend{
+		streamFn: func(context.Context, Invocation) (EventStream, error) {
+			streamCalls++
+			return &retryTestEventStream{events: []StreamEvent{
+				StreamNotice{Error: ProviderError{Kind: ProviderErrorUnavailable, Message: "notice", Retryable: true}},
+				StreamCompleted{},
+			}}, nil
+		},
+	}
+	wrapped := WrapBackend(backend, RetryMiddleware(RetryPolicy{MaxAttempts: 3}))
+	stream, err := wrapped.Stream(context.Background(), Invocation{ReplaySafe: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	first, err := stream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := first.(StreamNotice); !ok {
+		t.Fatalf("first event = %#v, want notice", first)
+	}
+	if _, err := stream.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	if streamCalls != 1 {
+		t.Fatalf("stream calls = %d, want no retry for StreamNotice", streamCalls)
+	}
+}
+
+func TestRetryMiddlewareStopsWhenContextIsCancelled(t *testing.T) {
+	calls := 0
+	backend := &retryTestBackend{
+		modelsFn: func(context.Context) (ModelCatalog, error) {
+			calls++
+			return ModelCatalog{}, ProviderError{Kind: ProviderErrorUnavailable, Message: "retry", Retryable: true}
+		},
+	}
+	wrapped := WrapBackend(backend, RetryMiddleware(RetryPolicy{MaxAttempts: 3, BaseDelay: time.Hour}))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := wrapped.Models(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Models error = %v, want context cancellation", err)
+	}
+	if calls != 1 {
+		t.Fatalf("Models calls = %d, want 1", calls)
+	}
+}
