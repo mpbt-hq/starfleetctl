@@ -4,6 +4,7 @@
 package modelproxy
 
 import (
+	"errors"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -126,5 +127,21 @@ func TestProviderCatalogConcurrencyIsBounded(t *testing.T) {
 	}
 	if gotMaxActive < 2 {
 		t.Fatalf("provider lookups did not run concurrently: max active %d", gotMaxActive)
+	}
+}
+
+func TestProviderCatalogSnapshotPreservesErrorsAndProviderOwnership(t *testing.T) {
+	lookupErr := errors.New("provider catalog unavailable")
+	cfg := &Config{Providers: []Provider{{ID: "nim-proxy"}}}
+	catalog := &ProviderCatalog{
+		infos: [][]ModelInfo{{{ID: "nvidia/model-x"}}},
+		errs:  []error{lookupErr},
+	}
+	infos := cfg.ModelInfosFromCatalog(catalog)
+	if len(infos) != 1 || infos[0].OwnedBy != "nim-proxy" {
+		t.Fatalf("model infos = %#v, want provider ownership attached", infos)
+	}
+	if got := cfg.ProviderErrorFromCatalog(catalog, "nim-proxy"); got != lookupErr {
+		t.Fatalf("provider error = %v, want original error", got)
 	}
 }

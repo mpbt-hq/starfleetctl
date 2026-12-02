@@ -114,7 +114,7 @@ func (p *Proxy) forwardChatUnary(w http.ResponseWriter, r *http.Request, prov *P
 		p.forwardChat(w, r, prov, model, body, true, ship, requestedModel, effectiveLimit, sessionID)
 		return
 	}
-	backend := p.backends[prov.ID]
+	backend := p.backends.Get(prov.ID)
 	if backend == nil {
 		p.forwardChat(w, r, prov, model, body, false, ship, requestedModel, effectiveLimit, sessionID)
 		return
