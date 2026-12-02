@@ -54,6 +54,7 @@ type Invocation struct {
 	Model      string
 	Messages   []BackendMessage
 	Tools      []ToolDefinition
+	ToolChoice ToolSelection
 	Options    GenerationOptions
 	ReplaySafe bool
 	Metadata   map[string]string
@@ -107,6 +108,14 @@ type ToolDefinition struct {
 	Name        string
 	Description string
 	Parameters  map[string]any
+}
+
+// ToolSelection describes a tool-selection policy independently of a provider's
+// wire representation. Set Mode to auto, none, or required, or ToolName to
+// select one named function.
+type ToolSelection struct {
+	Mode     string
+	ToolName string
 }
 
 // ToolCall is a normalized tool invocation returned by a backend.

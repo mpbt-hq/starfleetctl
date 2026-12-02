@@ -28,13 +28,18 @@ type OpenAIBackendConfig struct {
 	BaseURL string
 	APIKey  string
 	Client  *http.Client
+
+	// requestHeaders maps invocation metadata to headers for this concrete
+	// HTTP adapter. It is package-private so Backend does not expose HTTP.
+	requestHeaders func(map[string]string) map[string]string
 }
 
 // OpenAIBackend implements Backend using /models and /chat/completions.
 type OpenAIBackend struct {
 	baseURL string
 	apiKey  string
-	client  *http.Client
+	client         *http.Client
+	requestHeaders func(map[string]string) map[string]string
 }
 
 // NewOpenAIBackend creates an HTTP adapter. BaseURL may include a version
@@ -55,16 +60,26 @@ func NewOpenAIBackend(cfg OpenAIBackendConfig) (*OpenAIBackend, error) {
 	if client == nil {
 		client = http.DefaultClient
 	}
-	return &OpenAIBackend{baseURL: baseURL, apiKey: cfg.APIKey, client: client}, nil
+	return &OpenAIBackend{
+		baseURL: baseURL, apiKey: cfg.APIKey, client: client,
+		requestHeaders: cfg.requestHeaders,
+	}, nil
 }
 
-func (b *OpenAIBackend) newRequest(ctx context.Context, method, path string, body []byte) (*http.Request, error) {
+func (b *OpenAIBackend) newRequest(ctx context.Context, method, path string, body []byte, metadata map[string]string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, b.baseURL+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	if b.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+b.apiKey)
+	}
+	if b.requestHeaders != nil {
+		for name, value := range b.requestHeaders(metadata) {
+			if name != "" && value != "" {
+				req.Header.Set(name, value)
+			}
+		}
 	}
 	return req, nil
 }
@@ -91,7 +106,7 @@ type openAIModelList struct {
 
 // Models discovers and normalizes the provider's model catalog.
 func (b *OpenAIBackend) Models(ctx context.Context) (ModelCatalog, error) {
-	req, err := b.newRequest(ctx, http.MethodGet, "/models", nil)
+	req, err := b.newRequest(ctx, http.MethodGet, "/models", nil, nil)
 	if err != nil {
 		return ModelCatalog{}, err
 	}
@@ -166,6 +181,7 @@ type openAIChatRequest struct {
 	Model       string          `json:"model"`
 	Messages    []openAIMessage `json:"messages"`
 	Tools       []openAITool    `json:"tools,omitempty"`
+	ToolChoice  any             `json:"tool_choice,omitempty"`
 	Stream      bool            `json:"stream,omitempty"`
 	MaxTokens   int             `json:"max_tokens,omitempty"`
 	Temperature *float64        `json:"temperature,omitempty"`
@@ -219,8 +235,12 @@ func openAIRequest(inv Invocation, stream bool) (openAIChatRequest, error) {
 	if strings.TrimSpace(inv.Model) == "" {
 		return openAIChatRequest{}, ProviderError{Kind: ProviderErrorInvalidRequest, Message: "model is required"}
 	}
+	toolChoice, err := openAIToolChoice(inv.ToolChoice)
+	if err != nil {
+		return openAIChatRequest{}, err
+	}
 	out := openAIChatRequest{
-		Model: inv.Model, Stream: stream, MaxTokens: inv.Options.MaxOutputTokens,
+		Model: inv.Model, Stream: stream, ToolChoice: toolChoice, MaxTokens: inv.Options.MaxOutputTokens,
 		Temperature: inv.Options.Temperature, TopP: inv.Options.TopP,
 		Stop: append([]string(nil), inv.Options.Stop...), Seed: inv.Options.Seed,
 	}
@@ -246,6 +266,27 @@ func openAIRequest(inv Invocation, stream bool) (openAIChatRequest, error) {
 		})
 	}
 	return out, nil
+}
+
+
+func openAIToolChoice(choice ToolSelection) (any, error) {
+	if choice.ToolName != "" {
+		if choice.Mode != "" {
+			return nil, ProviderError{Kind: ProviderErrorInvalidRequest, Message: "tool choice cannot combine a mode and a function name"}
+		}
+		return map[string]any{
+			"type": "function",
+			"function": map[string]string{"name": choice.ToolName},
+		}, nil
+	}
+	switch choice.Mode {
+	case "":
+		return nil, nil
+	case "auto", "none", "required":
+		return choice.Mode, nil
+	default:
+		return nil, ProviderError{Kind: ProviderErrorInvalidRequest, Message: "unsupported tool choice mode: " + choice.Mode}
+	}
 }
 
 func encodeOpenAIInputParts(parts []InputPart) (any, error) {
@@ -286,7 +327,7 @@ func (b *OpenAIBackend) Invoke(ctx context.Context, inv Invocation) (BackendResp
 	if err != nil {
 		return BackendResponse{}, err
 	}
-	req, err := b.newRequest(ctx, http.MethodPost, "/chat/completions", body)
+	req, err := b.newRequest(ctx, http.MethodPost, "/chat/completions", body, inv.Metadata)
 	if err != nil {
 		return BackendResponse{}, err
 	}
@@ -486,7 +527,7 @@ func (b *OpenAIBackend) Stream(ctx context.Context, inv Invocation) (EventStream
 	if err != nil {
 		return nil, err
 	}
-	req, err := b.newRequest(ctx, http.MethodPost, "/chat/completions", body)
+	req, err := b.newRequest(ctx, http.MethodPost, "/chat/completions", body, inv.Metadata)
 	if err != nil {
 		return nil, err
 	}
