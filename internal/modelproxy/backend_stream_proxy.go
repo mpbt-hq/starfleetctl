@@ -116,11 +116,11 @@ func (p *Proxy) forwardChatStream(w http.ResponseWriter, r *http.Request, prov *
 			providerErr := *result.precommitFailure
 			strat := p.getStrategyForModel(requestedModel)
 			if strat != nil && shouldRerouteStreamError(providerErr) {
-				p.tracker.record(ship, prov.ID, requestedModel, result.usage, retries, true)
 				p.recordStrategyMetrics(strat, model, time.Since(startTime), usageTokenCount(result.usage), providerErr)
 				p.checkCircuitBreaker(strat, model)
 				metricsRecorded = true
 				if nextModel, nextProvider, ok := p.rerouteStreamStrategy(strat, model, sessionID, requestedModel, ship, prov); ok {
+					p.tracker.record(ship, prov.ID, requestedModel, result.usage, retries, true)
 					model, prov = nextModel, nextProvider
 					inv.Model = model
 					effectiveLimit = p.strategyModelContextLimit(strat, model)
@@ -154,7 +154,7 @@ func (p *Proxy) forwardChatStream(w http.ResponseWriter, r *http.Request, prov *
 				p.checkCircuitBreaker(strat, model)
 			}
 		}
-		if result.usage != nil && !result.failed {
+		if !result.failed {
 			p.clearSaturation(prov.ID)
 		}
 		return
@@ -303,11 +303,12 @@ func (p *Proxy) pipeBackendEventStream(w http.ResponseWriter, r *http.Request, s
 				result.localErr = err
 				return result
 			}
-			if err := writeFrame(StreamFrameMetadata{}, ": keepalive"); err != nil {
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
 				result.failed = true
 				result.localErr = err
 				return result
 			}
+			_ = controller.Flush()
 		case read, ok := <-reads:
 			if !ok {
 				if !committed {
@@ -459,7 +460,7 @@ func writeBackendStreamEvent(write func(StreamFrameMetadata, string) error, even
 	case StreamContentDelta:
 		if !*roleSent {
 			*roleSent = true
-			role := map[string]any{"index": 0, "delta": map[string]any{"role": "assistant"}, "finish_reason": nil}
+			role := map[string]any{"index": typed.Index, "delta": map[string]any{"role": "assistant"}, "finish_reason": nil}
 			payload, err := marshalBackendStreamChunk(started, []any{role}, nil, nil)
 			if err != nil {
 				return err

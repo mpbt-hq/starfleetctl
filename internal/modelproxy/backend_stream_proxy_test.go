@@ -105,3 +105,29 @@ func TestChatStreamingBackendDoesNotRetryAfterContent(t *testing.T) {
 		t.Fatalf("expected partial content and terminal interruption: %s", body)
 	}
 }
+
+func TestChatStreamingBackendEncodesToolCallsAndUsage(t *testing.T) {
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			fmt.Fprint(w, `{"data":[{"id":"m1"}]}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"id\":\"chatcmpl-2\",\"model\":\"m1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"run\",\"arguments\":\"{\\\"x\\\":\"}}]},\"finish_reason\":null}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	})
+	p, _ := testProxy(t, upstream)
+	resp := postChat(t, p, "m1", true)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	text := string(body)
+	for _, want := range []string{`"tool_calls"`, `"id":"call-1"`, `"name":"run"`, `"arguments"`, `"finish_reason":"tool_calls"`, `"prompt_tokens":4`, `"completion_tokens":2`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("stream missing %q: %s", want, text)
+		}
+	}
+}
