@@ -84,6 +84,53 @@ func runStreamTestRequest(p *Proxy, provider *Provider, body string) *httptest.R
 	return recorder
 }
 
+func TestForwardChatStreamBackendRespectsZeroRetryBudgetAndRecordsSetupSaturation(t *testing.T) {
+	backend := &scriptedStreamBackend{
+		streamErrors: []error{ProviderError{
+			Kind: ProviderErrorRateLimited, Message: "rate limit", Retryable: true,
+			RetryAfter: 2 * time.Second,
+		}},
+	}
+	provider := &Provider{ID: "test", MaxRetries: 0}
+	proxy := newStreamTestProxy(backend, provider)
+	body := "{\"model\":\"test/model\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+	recorder := runStreamTestRequest(proxy, provider, body)
+
+	if backend.calls != 1 {
+		t.Fatalf("stream attempts = %d, want one when MaxRetries is zero", backend.calls)
+	}
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429: %s", recorder.Code, recorder.Body.String())
+	}
+	proxy.satMu.Lock()
+	state := proxy.sat[provider.ID]
+	proxy.satMu.Unlock()
+	if state == nil || state.retryAfter != 2*time.Second {
+		t.Fatalf("saturation state = %+v, want 2s cooldown", state)
+	}
+}
+
+func TestForwardChatStreamBackendRecordsTerminalSaturationEvent(t *testing.T) {
+	backend := &scriptedStreamBackend{streams: [][]StreamEvent{{
+		StreamStarted{ID: "response", Model: "upstream-model"},
+		StreamFailed{Error: ProviderError{
+			Kind: ProviderErrorRateLimited, Message: "rate limit", Retryable: true,
+			RetryAfter: 3 * time.Second,
+		}},
+	}}}
+	provider := &Provider{ID: "test", MaxRetries: 0}
+	proxy := newStreamTestProxy(backend, provider)
+	body := "{\"model\":\"test/model\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+	_ = runStreamTestRequest(proxy, provider, body)
+
+	proxy.satMu.Lock()
+	state := proxy.sat[provider.ID]
+	proxy.satMu.Unlock()
+	if state == nil || state.retryAfter != 3*time.Second {
+		t.Fatalf("saturation state = %+v, want 3s cooldown", state)
+	}
+}
+
 func TestForwardChatStreamBackendRetriesBeforeFirstContent(t *testing.T) {
 	backend := &scriptedStreamBackend{
 		streams: [][]StreamEvent{

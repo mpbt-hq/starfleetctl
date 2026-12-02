@@ -49,6 +49,8 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 		if maxAttempts < 1 {
 			maxAttempts = 1
 		}
+		strategy := p.getStrategyForModel(requestedModel)
+		singleAttemptRetryOK := strategy == nil && maxAttempts < 2
 		if maxAttempts < 2 {
 			maxAttempts = 2
 		}
@@ -59,10 +61,17 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 			MaxDelay: 30 * time.Second,
 			MaxBufferedEvents: 64,
 			ShouldRetry: func(providerErr ProviderError) bool {
-				if p.getStrategyForModel(requestedModel) != nil && isBackendStreamInterruption(providerErr) {
+				if strategy != nil && isBackendStreamInterruption(providerErr) {
 					return false
 				}
-				return providerErr.Retryable || providerHTTPStatus(providerErr) == http.StatusNotFound || upstreamFaultText(providerErr.Message) || retryableErrorText(providerErr.Message) || isDegradedFunctionError(providerErr.Message)
+				if singleAttemptRetryOK {
+					status := providerHTTPStatus(providerErr)
+					return isBackendStreamInterruption(providerErr) || status == http.StatusNotFound ||
+						upstreamFaultText(providerErr.Message) || isDegradedFunctionError(providerErr.Message)
+				}
+				return providerErr.Retryable || providerHTTPStatus(providerErr) == http.StatusNotFound ||
+					upstreamFaultText(providerErr.Message) || retryableErrorText(providerErr.Message) ||
+					isDegradedFunctionError(providerErr.Message)
 			},
 			OnRetry: func(_ int, providerErr ProviderError) {
 				retries++
@@ -76,6 +85,11 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 		stream, openErr = wrapped.Stream(r.Context(), inv)
 		if openErr == nil {
 			p.clearSaturation(prov.ID)
+		} else {
+			providerErr := streamProviderError(openErr)
+			if isProviderSaturationError(providerErr) {
+				p.recordSaturationDelay(prov, providerErr.RetryAfter)
+			}
 		}
 		return openErr
 	}
@@ -215,6 +229,9 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 					return
 				}
 				providerErr := streamProviderError(recvErr)
+				if isProviderSaturationError(providerErr) {
+					p.recordSaturationDelay(prov, providerErr.RetryAfter)
+				}
 				if !sawContent && !headersWritten {
 					if ok, failoverErr := p.tryBackendStreamFailover(w, &prov, &model, &inv, requestedModel, sessionID, ship, &effectiveLimit, &retries, &stream, startTime, providerErr, openStream); ok {
 						preContent = nil
@@ -326,6 +343,9 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 				}
 				startRecv()
 			case StreamFailed:
+				if isProviderSaturationError(typed.Error) {
+					p.recordSaturationDelay(prov, typed.Error.RetryAfter)
+				}
 				if !sawContent && !headersWritten {
 					if ok, failoverErr := p.tryBackendStreamFailover(w, &prov, &model, &inv, requestedModel, sessionID, ship, &effectiveLimit, &retries, &stream, startTime, typed.Error, openStream); ok {
 						preContent = nil

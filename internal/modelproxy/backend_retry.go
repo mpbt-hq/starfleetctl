@@ -95,15 +95,18 @@ func (b *retryBackend) Stream(ctx context.Context, inv Invocation) (EventStream,
 	if inv.ReplaySafe {
 		maxAttempts = b.policy.MaxAttempts
 	}
-	stream, attempts, err := b.openStream(ctx, inv, maxAttempts)
+	if maxAttempts <= 1 {
+		stream, _, err := b.openStream(ctx, inv, maxAttempts)
+		return stream, err
+	}
+	streamCtx, cancel := context.WithCancel(ctx)
+	stream, attempts, err := b.openStream(streamCtx, inv, maxAttempts)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
-	if maxAttempts <= 1 {
-		return stream, nil
-	}
 	return &retryingEventStream{
-		ctx: ctx, backend: b.next, invocation: inv, policy: b.policy,
+		ctx: streamCtx, cancel: cancel, backend: b.next, invocation: inv, policy: b.policy,
 		maxAttempts: maxAttempts, attempts: attempts, current: stream,
 		maxBufferedEvents: b.policy.MaxBufferedEvents, commitCh: make(chan struct{}),
 	}, nil
@@ -206,23 +209,25 @@ const (
 var errStreamCommitted = errors.New("modelproxy: downstream stream committed")
 
 type retryingEventStream struct {
-	ctx        context.Context
-	backend    Backend
-	invocation Invocation
-	policy     RetryPolicy
-	maxAttempts int
-	attempts   int
+	mu                sync.Mutex
+	ctx               context.Context
+	cancel            context.CancelFunc
+	backend           Backend
+	invocation        Invocation
+	policy            RetryPolicy
+	maxAttempts       int
+	attempts          int
 	maxBufferedEvents int
-	current    EventStream
-	preContent []StreamEvent
-	pending    []StreamEvent
-	pendingErr error
-	errSent    bool
-	commitState atomic.Uint32
-	commitCh    chan struct{}
-	commitOnce  sync.Once
-	terminal   bool
-	closed     bool
+	current           EventStream
+	preContent        []StreamEvent
+	pending           []StreamEvent
+	pendingErr        error
+	errSent           bool
+	commitState       atomic.Uint32
+	commitCh          chan struct{}
+	commitOnce        sync.Once
+	terminal          bool
+	closed            bool
 }
 
 func (s *retryingEventStream) Commit() {
@@ -239,20 +244,42 @@ func (s *retryingEventStream) beginRetry() bool {
 }
 
 func (s *retryingEventStream) Close() error {
+	s.mu.Lock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil
 	}
 	s.closed = true
-	s.pending = nil
-	s.preContent = nil
-	if s.current != nil {
-		return s.current.Close()
+	current := s.current
+	s.current = nil
+	cancel := s.cancel
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if current != nil {
+		return current.Close()
 	}
 	return nil
 }
 
+func (s *retryingEventStream) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *retryingEventStream) currentStream() (EventStream, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.current, s.closed
+}
+
 func (s *retryingEventStream) Recv() (StreamEvent, error) {
 	for {
+		if s.isClosed() {
+			return nil, io.EOF
+		}
 		if len(s.pending) > 0 {
 			event := s.pending[0]
 			s.pending = s.pending[1:]
@@ -262,11 +289,17 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 			s.errSent = true
 			return nil, s.pendingErr
 		}
-		if s.closed || s.terminal || s.errSent {
+		if s.terminal || s.errSent {
 			return nil, io.EOF
 		}
-
-		event, err := s.current.Recv()
+		current, closed := s.currentStream()
+		if closed || current == nil {
+			return nil, io.EOF
+		}
+		event, err := current.Recv()
+		if s.isClosed() {
+			return nil, io.EOF
+		}
 		if err != nil {
 			providerErr := streamProviderError(err)
 			if s.invocation.ReplaySafe && !s.committed() && shouldRetryProviderError(s.policy, providerErr) &&
@@ -373,9 +406,16 @@ func (s *retryingEventStream) queuePreContent(event StreamEvent, terminal bool) 
 // retry replaces a failed pre-content stream. A provider error from stream
 // setup is returned as a terminal event; local/context errors remain Go errors.
 func (s *retryingEventStream) retry(failure ProviderError) (error, *ProviderError) {
-	if s.current != nil {
-		_ = s.current.Close()
-		s.current = nil
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return io.EOF, nil
+	}
+	current := s.current
+	s.current = nil
+	s.mu.Unlock()
+	if current != nil {
+		_ = current.Close()
 	}
 	lastProviderErr := failure
 	for s.attempts < s.maxAttempts {
@@ -397,7 +437,14 @@ func (s *retryingEventStream) retry(failure ProviderError) (error, *ProviderErro
 		s.attempts++
 		stream, err := s.backend.Stream(s.ctx, s.invocation)
 		if err == nil {
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				_ = stream.Close()
+				return io.EOF, nil
+			}
 			s.current = stream
+			s.mu.Unlock()
 			s.preContent = nil
 			s.commitState.CompareAndSwap(streamRetryStateAttemptStarted, streamRetryStateOpen)
 			return nil, nil

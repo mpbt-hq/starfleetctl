@@ -260,6 +260,43 @@ func (s *retryTestBlockingStream) Close() error {
 	return nil
 }
 
+func TestRetryMiddlewareCloseUnblocksConcurrentRecv(t *testing.T) {
+	source := &retryTestBlockingStream{
+		events: make(chan StreamEvent, 1), entered: make(chan struct{}), closed: make(chan struct{}),
+	}
+	backend := &retryTestBackend{
+		streamFn: func(context.Context, Invocation) (EventStream, error) {
+			return source, nil
+		},
+	}
+	wrapped := WrapBackend(backend, RetryMiddleware(RetryPolicy{MaxAttempts: 2}))
+	stream, err := wrapped.Stream(context.Background(), Invocation{ReplaySafe: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, recvErr := stream.Recv()
+		result <- recvErr
+	}()
+	select {
+	case <-source.entered:
+	case <-time.After(time.Second):
+		t.Fatal("Recv did not reach the blocking upstream read")
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case recvErr := <-result:
+		if !errors.Is(recvErr, io.EOF) {
+			t.Fatalf("Recv error after Close = %v, want EOF", recvErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not unblock concurrent Recv")
+	}
+}
+
 func TestRetryMiddlewareCommitPreventsPreContentRetry(t *testing.T) {
 	streamCalls := 0
 	source := &retryTestBlockingStream{
