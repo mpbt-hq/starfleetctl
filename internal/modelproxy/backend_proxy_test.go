@@ -46,7 +46,7 @@ func TestForwardChatUnaryUsesBackendAndPreservesOpenAIResponse(t *testing.T) {
 		logger: log.New(io.Discard, "", 0),
 		tracker: newShipTracker(),
 		sat: make(map[string]*saturationState),
-		backends: map[string]Backend{"test": backend},
+		backends: testBackendRegistry(map[string]Backend{"test": backend}),
 	}
 	body := []byte(`{"model":"provider/model","messages":[{"role":"user","content":"hi"}]}`)
 	recorder := httptest.NewRecorder()
@@ -92,7 +92,7 @@ func TestForwardChatUnaryRetriesSaturationThroughBackend(t *testing.T) {
 		logger: log.New(io.Discard, "", 0),
 		tracker: newShipTracker(),
 		sat: make(map[string]*saturationState),
-		backends: map[string]Backend{"test": backend},
+		backends: testBackendRegistry(map[string]Backend{"test": backend}),
 	}
 	body := []byte(`{"model":"model-a","messages":[{"role":"user","content":"hi"}]}`)
 	recorder := httptest.NewRecorder()
@@ -123,7 +123,7 @@ func TestForwardChatUnaryPreservesProviderErrorExtensions(t *testing.T) {
 		logger: log.New(io.Discard, "", 0),
 		tracker: newShipTracker(),
 		sat: make(map[string]*saturationState),
-		backends: map[string]Backend{"test": backend},
+		backends: testBackendRegistry(map[string]Backend{"test": backend}),
 	}
 	body := []byte(`{"model":"model-a","messages":[]}`)
 	recorder := httptest.NewRecorder()

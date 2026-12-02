@@ -4,6 +4,7 @@
 package modelproxy
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -73,46 +74,30 @@ func (c *Config) virtualModelInfos(prov Provider) []ModelInfo {
 // For virtual meta-model providers the catalog is synthesized from the
 // strategies — no upstream query is possible or needed.
 // For direct providers (Direct=true), skip the proxy query entirely.
-func (c *Config) modelInfoFor(prov Provider) []ModelInfo {
+func (c *Config) modelInfoFor(prov Provider, registry *BackendRegistry) ([]ModelInfo, error) {
 	if prov.isVirtual() {
-		return c.virtualModelInfos(prov)
+		return c.virtualModelInfos(prov), nil
 	}
-	// Direct providers bypass the proxy — query upstream directly.
 	if prov.Direct {
-		raw, ferr := fetchModelInfo(prov)
-		if ferr != nil {
-			return nil
+		return fetchModelInfoFromRegistry(prov, registry)
+	}
+	if infos, ok := proxyModelInfosViaLocal(c, prov); ok {
+		return infos, nil
+	}
+	return fetchModelInfoFromRegistry(prov, registry)
+}
+
+func fetchModelInfoFromRegistry(prov Provider, registry *BackendRegistry) ([]ModelInfo, error) {
+	backend := registry.Get(prov.ID)
+	if backend == nil {
+		if err := registry.InitError(prov.ID); err != nil {
+			return nil, err
 		}
-		infos := make([]ModelInfo, len(raw))
-		for i, m := range raw {
-			m.OwnedBy = prov.ID
-			infos[i] = m
-		}
-		return infos
+		return nil, fmt.Errorf("provider %s has no backend adapter", prov.ID)
 	}
-	client := &http.Client{Timeout: modelCatalogProxyTimeout}
-	resp, err := client.Get(c.proxyBaseURL() + "/models?provider=" + prov.ID)
-	if err == nil {
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			var out struct {
-				Data []ModelInfo `json:"data"`
-			}
-			if decodeErr := jsonDecode(resp, &out); decodeErr == nil {
-				return out.Data
-			}
-		}
-	}
-	raw, ferr := fetchModelInfo(prov)
-	if ferr != nil {
-		return nil
-	}
-	infos := make([]ModelInfo, len(raw))
-	for i, m := range raw {
-		m.OwnedBy = prov.ID
-		infos[i] = m
-	}
-	return infos
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return fetchModelInfoWithBackend(ctx, prov, backend)
 }
 
 // The local proxy may populate a cold model cache by querying the upstream,
@@ -325,51 +310,10 @@ func modalitiesFromCaps(caps []string) ([]string, []string) {
 // dropdown and the model health check.
 func ProxyModelInfos(root string) []ModelInfo {
 	cfg, err := Load(root)
-	if err != nil {
+	if err != nil || len(cfg.Providers) == 0 {
 		return nil
 	}
-	if len(cfg.Providers) == 0 {
-		return nil
-	}
-	var out []ModelInfo
-	for _, prov := range cfg.Providers {
-		if prov.isVirtual() {
-			// Virtual meta-model provider: no upstream; its catalog is
-			// synthesized from the strategies.
-			out = append(out, cfg.virtualModelInfos(prov)...)
-			continue
-		}
-		var infos []ModelInfo
-		// Direct providers bypass the proxy — query upstream directly.
-		if prov.Direct {
-			raw, ferr := fetchModelInfo(prov)
-			if ferr != nil {
-				continue
-			}
-			infos = raw
-			for _, m := range infos {
-				m.OwnedBy = prov.ID
-				out = append(out, m)
-			}
-			continue
-		}
-		var ok bool
-		infos, ok = proxyModelInfosViaLocal(cfg, prov)
-		if !ok {
-			// No local proxy running — query the upstream directly (no
-			// catalog enrichment without the proxy, but ids still valid).
-			raw, ferr := fetchModelInfo(prov)
-			if ferr != nil {
-				continue
-			}
-			infos = raw
-		}
-		for _, m := range infos {
-			m.OwnedBy = prov.ID
-			out = append(out, m)
-		}
-	}
-	return out
+	return cfg.ModelInfosFromCatalog(cfg.LoadProviderCatalog())
 }
 
 // proxyModelInfosViaLocal queries the running local proxy for one provider's
@@ -404,8 +348,17 @@ func checkModels(root string) error {
 		fmt.Println("model-proxy: no providers configured in model-proxy.yaml")
 		return nil
 	}
-	for _, prov := range cfg.Providers {
-		models := cfg.ModelListFor(prov)
+	catalog := cfg.LoadProviderCatalog()
+	for i, prov := range cfg.Providers {
+		var models []string
+		if i < len(catalog.infos) {
+			for _, info := range catalog.infos[i] {
+				if info.ID != "" {
+					models = append(models, info.ID)
+				}
+			}
+		}
+		sort.Strings(models)
 		fmt.Printf("%s (%s): %d models\n", prov.ID, prov.BaseURL, len(models))
 		for _, id := range models {
 			fmt.Printf("  %s\n", id)
@@ -419,6 +372,7 @@ func checkModels(root string) error {
 // validation and config generation share exactly the same discovery results.
 type ProviderCatalog struct {
 	infos [][]ModelInfo
+	errs  []error
 }
 
 const maxConcurrentProviderCatalogRequests = 8
@@ -426,7 +380,11 @@ const maxConcurrentProviderCatalogRequests = 8
 // LoadProviderCatalog queries independent provider catalogs concurrently while
 // preserving configuration order in the returned snapshot.
 func (c *Config) LoadProviderCatalog() *ProviderCatalog {
-	catalog := &ProviderCatalog{infos: make([][]ModelInfo, len(c.Providers))}
+	registry := NewBackendRegistry(c.Providers)
+	catalog := &ProviderCatalog{
+		infos: make([][]ModelInfo, len(c.Providers)),
+		errs:  make([]error, len(c.Providers)),
+	}
 	sem := make(chan struct{}, maxConcurrentProviderCatalogRequests)
 	var wg sync.WaitGroup
 	for i := range c.Providers {
@@ -443,8 +401,9 @@ func (c *Config) LoadProviderCatalog() *ProviderCatalog {
 				fmt.Fprintf(os.Stderr, "starfleet-startup at=%s start_id=%q ship=%q pid=%d phase=provider_catalog provider=%q event=begin direct=%t\n",
 					time.Now().UTC().Format(time.RFC3339Nano), startID, shipID, os.Getpid(), provider.ID, provider.Direct)
 			}
-			infos := c.modelInfoFor(provider)
+			infos, lookupErr := c.modelInfoFor(provider, registry)
 			catalog.infos[index] = infos
+			catalog.errs[index] = lookupErr
 			if startID != "" {
 				fmt.Fprintf(os.Stderr, "starfleet-startup at=%s start_id=%q ship=%q pid=%d phase=provider_catalog provider=%q event=end elapsed=%s models=%d\n",
 					time.Now().UTC().Format(time.RFC3339Nano), startID, shipID, os.Getpid(), provider.ID, time.Since(started), len(infos))
@@ -457,6 +416,37 @@ func (c *Config) LoadProviderCatalog() *ProviderCatalog {
 
 // FindProviderForModelInCatalog returns the first configured provider that
 // serves model, along with that provider's already-discovered model metadata.
+func (c *Config) ModelInfosFromCatalog(catalog *ProviderCatalog) []ModelInfo {
+	if catalog == nil {
+		return nil
+	}
+	var infos []ModelInfo
+	for i, provider := range c.Providers {
+		if i >= len(catalog.infos) {
+			break
+		}
+		for _, info := range catalog.infos[i] {
+			info.OwnedBy = provider.ID
+			info.Caps = append([]string(nil), info.Caps...)
+			infos = append(infos, info)
+		}
+	}
+	return infos
+}
+
+// ProviderErrorFromCatalog returns the discovery error recorded for provider.
+func (c *Config) ProviderErrorFromCatalog(catalog *ProviderCatalog, providerID string) error {
+	if catalog == nil {
+		return nil
+	}
+	for i, provider := range c.Providers {
+		if provider.ID == providerID && i < len(catalog.errs) {
+			return catalog.errs[i]
+		}
+	}
+	return nil
+}
+
 func (c *Config) FindProviderForModelInCatalog(model string, catalog *ProviderCatalog) (string, []ModelInfo) {
 	if model == "" || catalog == nil {
 		return "", nil

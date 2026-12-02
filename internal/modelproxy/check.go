@@ -172,8 +172,11 @@ func RunCheck(root string, probe bool) (*CheckReport, error) {
 // runCheckWithConfig runs the check with an already-loaded config and the
 // capability probe governed by cfg.Health.CapabilityProbe.
 func runCheckWithConfig(cfg *Config, root string, probe bool) (*CheckReport, error) {
-	// Get unified model list from modelproxy (includes both proxied and direct providers)
-	modelInfos := ProxyModelInfos(root)
+	// Reuse the already-loaded config and one provider catalog snapshot for the
+	// advertised model list. Served-set verification below remains a fresh
+	// backend query so stale local-proxy cache entries are still detected.
+	catalog := cfg.LoadProviderCatalog()
+	modelInfos := cfg.ModelInfosFromCatalog(catalog)
 	if modelInfos == nil {
 		return &CheckReport{At: time.Now(), Probe: probe}, nil
 	}

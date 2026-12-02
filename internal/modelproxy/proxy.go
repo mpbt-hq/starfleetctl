@@ -165,14 +165,13 @@ type Proxy struct {
 	cfg       *Config
 	logger    *log.Logger
 	logWriter *rotatingWriter
-	// modelCache maps provider ID → set of model IDs, refreshed on demand.
-	cacheMu   sync.RWMutex
-	modelSets map[string]map[string]bool
-	modelInfo map[string][]ModelInfo
-	cacheAt   map[string]time.Time
+	// One immutable provider catalog snapshot backs both model metadata and
+	// model-ID routing, avoiding independent cache timestamps and stale sets.
+	catalogMu sync.RWMutex
+	catalogs  map[string]providerModelCatalog
 	tracker   *shipTracker
-	mux       *http.ServeMux
-	backends  map[string]Backend
+	mux      *http.ServeMux
+	backends *BackendRegistry
 
 	// Saturation gate per provider: when a provider returns 429/saturation,
 	// subsequent requests wait behind a single cooldown timer that respects
@@ -184,6 +183,13 @@ type Proxy struct {
 	strategyMu      sync.RWMutex
 	strategies      map[string]*StrategyState
 	sessionAffinity *SessionAffinity
+}
+
+type providerModelCatalog struct {
+	infos []ModelInfo
+	set   map[string]bool
+	at    time.Time
+	err   error
 }
 
 // saturationState tracks the saturation cooldown for a single provider.
@@ -209,30 +215,22 @@ func New(cfg *Config) *Proxy {
 		// Replace the standard logger's output with our rotating writer.
 		log.SetOutput(logWriter)
 	}
+	backends := NewBackendRegistry(cfg.Providers)
 	p := &Proxy{
 		cfg:             cfg,
 		logger:          log.Default(),
 		logWriter:       logWriter,
-		modelSets:       map[string]map[string]bool{},
-		modelInfo:       map[string][]ModelInfo{},
-		cacheAt:         map[string]time.Time{},
+		catalogs:        map[string]providerModelCatalog{},
 		tracker:         newShipTracker(),
 		sat:             map[string]*saturationState{},
 		strategies:      map[string]*StrategyState{},
 		sessionAffinity: &SessionAffinity{mapping: make(map[string]string)},
-		backends:        make(map[string]Backend, len(cfg.Providers)),
+		backends:        backends,
 	}
-	for i := range cfg.Providers {
-		prov := &cfg.Providers[i]
-		if prov.isVirtual() {
-			continue
-		}
-		backend, err := newProviderBackend(prov)
-		if err != nil {
+	for _, prov := range cfg.Providers {
+		if err := backends.InitError(prov.ID); err != nil {
 			p.logf("provider %s: cannot initialize backend adapter: %v", prov.ID, err)
-			continue
 		}
-		p.backends[prov.ID] = backend
 	}
 	p.mux = http.NewServeMux()
 	p.mux.HandleFunc("/v1/models", p.handleModels)
@@ -673,70 +671,70 @@ func (p *Proxy) checkCircuitBreaker(ss *StrategyState, modelID string) {
 	}
 }
 func (p *Proxy) providerModelSet(prov Provider) map[string]bool {
-	p.cacheMu.RLock()
-	set, ok := p.modelSets[prov.ID]
-	at := p.cacheAt[prov.ID]
-	p.cacheMu.RUnlock()
-	if ok && time.Since(at) < 60*time.Second {
-		return set
+	p.providerModelInfo(prov)
+	p.catalogMu.RLock()
+	cached := p.catalogs[prov.ID]
+	p.catalogMu.RUnlock()
+	if cached.set == nil {
+		return map[string]bool{}
 	}
-
-	models, err := fetchModels(prov)
-	if err != nil {
-		p.logf("model query %s: %v", prov.ID, err)
-		set = map[string]bool{}
-	} else {
-		set = make(map[string]bool, len(models))
-		for _, id := range models {
-			set[id] = true
-		}
-	}
-	p.cacheMu.Lock()
-	p.modelSets[prov.ID] = set
-	p.cacheAt[prov.ID] = time.Now()
-	p.cacheMu.Unlock()
-	return set
+	return cached.set
 }
 
-// providerModelInfo returns the full model metadata a provider serves, using
-// a short-lived cache and the upstream /models query as source of truth.
+// providerModelInfo returns the metadata and ID set from one cached provider
+// catalog snapshot. Both routing and /models therefore observe the same
+// upstream generation and refresh timestamp.
 func (p *Proxy) providerModelInfo(prov Provider) []ModelInfo {
-	p.cacheMu.RLock()
-	info, ok := p.modelInfo[prov.ID]
-	at := p.cacheAt[prov.ID]
-	p.cacheMu.RUnlock()
-	if ok && time.Since(at) < 60*time.Second {
-		return info
+	p.catalogMu.RLock()
+	cached, ok := p.catalogs[prov.ID]
+	p.catalogMu.RUnlock()
+	if ok && time.Since(cached.at) < 60*time.Second {
+		return cloneModelInfos(cached.infos)
 	}
 
-	raw, err := fetchModelInfo(prov)
+	backend := p.backends.Get(prov.ID)
+	var infos []ModelInfo
+	var err error
+	if backend == nil {
+		err = p.backends.InitError(prov.ID)
+		if err == nil {
+			err = fmt.Errorf("provider %s has no backend adapter", prov.ID)
+		}
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		infos, err = fetchModelInfoWithBackend(ctx, prov, backend)
+		cancel()
+	}
 	if err != nil {
 		p.logf("model query %s: %v", prov.ID, err)
-		info = nil
+		infos = nil
 	} else {
-		info = make([]ModelInfo, len(raw))
-		for i, m := range raw {
-			info[i] = m
-			meta := catalog.lookup(m.ID)
-			if info[i].Label == "" {
-				info[i].Label = meta.Label
+		for i := range infos {
+			meta := catalog.lookup(infos[i].ID)
+			if infos[i].Label == "" {
+				infos[i].Label = meta.Label
 			}
-			if info[i].Context == 0 {
-				info[i].Context = meta.Context
+			if infos[i].Context == 0 {
+				infos[i].Context = meta.Context
 			}
-			if info[i].Output == 0 {
-				info[i].Output = meta.Output
+			if infos[i].Output == 0 {
+				infos[i].Output = meta.Output
 			}
-			if len(info[i].Caps) == 0 {
-				info[i].Caps = meta.Caps
+			if len(infos[i].Caps) == 0 {
+				infos[i].Caps = append([]string(nil), meta.Caps...)
 			}
 		}
 	}
-	p.cacheMu.Lock()
-	p.modelInfo[prov.ID] = info
-	p.cacheAt[prov.ID] = time.Now()
-	p.cacheMu.Unlock()
-	return info
+	set := make(map[string]bool, len(infos))
+	for _, info := range infos {
+		if info.ID != "" {
+			set[info.ID] = true
+		}
+	}
+	p.catalogMu.Lock()
+	p.catalogs[prov.ID] = providerModelCatalog{infos: cloneModelInfos(infos), set: set, at: time.Now(), err: err}
+	p.catalogMu.Unlock()
+	return cloneModelInfos(infos)
 }
 
 // fetchModels queries an upstream OpenAI-compatible /models endpoint and
@@ -755,20 +753,25 @@ func fetchModels(prov Provider) ([]string, error) {
 	return ids, nil
 }
 
-// fetchModelInfo queries the provider backend and converts its normalized
+// fetchModelInfo queries a provider backend and converts its normalized
 // catalog into the legacy ModelInfo shape consumed by the proxy and config
 // generator. The provider filter remains outside the backend: it is proxy
 // policy, not part of the provider protocol.
 func fetchModelInfo(prov Provider) ([]ModelInfo, error) {
-	backend, err := NewOpenAIBackend(OpenAIBackendConfig{
-		BaseURL: prov.BaseURL,
-		APIKey:  prov.APIKey,
-		Client:  &http.Client{Timeout: 15 * time.Second},
-	})
-	if err != nil {
+	registry := NewBackendRegistry([]Provider{prov})
+	if err := registry.InitError(prov.ID); err != nil {
 		return nil, err
 	}
-	catalog, err := backend.Models(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return fetchModelInfoWithBackend(ctx, prov, registry.Get(prov.ID))
+}
+
+func fetchModelInfoWithBackend(ctx context.Context, prov Provider, backend Backend) ([]ModelInfo, error) {
+	if backend == nil {
+		return nil, fmt.Errorf("provider %s has no backend adapter", prov.ID)
+	}
+	catalog, err := backend.Models(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -784,12 +787,15 @@ func fetchModelInfo(prov Provider) ([]ModelInfo, error) {
 		}
 		infos = append(infos, info)
 	}
-	// Apply the provider's model filter (model_filter in model-proxy.yaml):
-	// "" / "all" pass everything through; "free-only" keeps only free-tier
-	// models; anything else is a comma-separated explicit allowlist. Applied
-	// here so proxy serving, config generation and `model-proxy models` all
-	// see the same filtered listing.
 	return applyModelFilter(prov, infos), nil
+}
+
+func cloneModelInfos(infos []ModelInfo) []ModelInfo {
+	cloned := append([]ModelInfo(nil), infos...)
+	for i := range cloned {
+		cloned[i].Caps = append([]string(nil), cloned[i].Caps...)
+	}
+	return cloned
 }
 
 // handleModels serves GET /v1/models — the consolidated list of all upstream
