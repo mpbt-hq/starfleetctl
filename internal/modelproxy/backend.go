@@ -45,7 +45,10 @@ type BackendModel struct {
 	ContextLimit int
 	OutputLimit  int
 	Capabilities []string
-	Metadata     map[string]string
+	Metadata      map[string]string
+	// OpaquePayload is an optional lossless provider response payload. It has no
+	// HTTP semantics and is intended for compatible proxy pass-through.
+	OpaquePayload []byte
 }
 
 // Invocation metadata keys used by adapters for client identity propagation.
@@ -68,7 +71,10 @@ type Invocation struct {
 	Tools      []ToolDefinition
 	Options    GenerationOptions
 	ReplaySafe bool
-	Metadata   map[string]string
+	Metadata      map[string]string
+	// OpaquePayload is an optional backend-specific request payload for lossless
+	// pass-through. Middleware treats it as opaque; adapters may preserve or ignore it.
+	OpaquePayload []byte
 }
 
 // BackendMessage is one role-bearing conversation item. ToolCallID associates
