@@ -95,6 +95,7 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 	headersWritten := false
 	sawContent := false
 	var usage *Usage
+	usageSent := false
 	var started StreamStarted
 	var preContent []StreamEvent
 	flusher, _ := w.(http.Flusher)
@@ -131,6 +132,7 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 				if err := writeBackendStreamUsage(writeJSON, started, model, event); err != nil {
 					return err
 				}
+				usageSent = true
 			}
 		}
 		preContent = nil
@@ -222,6 +224,7 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 					closeBackendEventStream(stream)
 					return
 				}
+				usageSent = true
 			} else {
 				preContent = append(preContent, typed)
 			}
@@ -304,6 +307,9 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 				finish(true, err)
 				closeBackendEventStream(stream)
 				return
+			}
+			if usageSent {
+				typed.Usage = TokenUsage{}
 			}
 			if err := writeBackendStreamCompleted(writeJSON, started, model, typed); err != nil {
 				finish(true, err)

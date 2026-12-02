@@ -367,3 +367,22 @@ func TestStreamProviderErrorTreatsPrematureEOFAsRetryable(t *testing.T) {
 		t.Fatalf("streamProviderError(io.EOF) = %+v, want retryable unavailable error", providerErr)
 	}
 }
+
+
+func TestForwardChatStreamBackendEmitsUsageOnlyOnce(t *testing.T) {
+	usage := TokenUsage{InputTokens: 3, OutputTokens: 2, TotalTokens: 5}
+	backend := &scriptedStreamBackend{streams: [][]StreamEvent{{
+		StreamStarted{ID: "response", Model: "upstream-model"},
+		StreamContentDelta{Index: 0, Part: ResponsePart{Kind: PartText, Text: "hello"}},
+		StreamUsageUpdate{Usage: usage},
+		StreamCompleted{FinishReason: "stop", Usage: usage, Choices: []StreamChoiceCompletion{{Index: 0, FinishReason: "stop"}}},
+	}}}
+	provider := &Provider{ID: "test"}
+	proxy := newStreamTestProxy(backend, provider)
+	body := "{\"model\":\"test/model\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+	recorder := runStreamTestRequest(proxy, provider, body)
+	response := recorder.Body.String()
+	if count := strings.Count(response, "\"usage\""); count != 1 {
+		t.Fatalf("stream emitted %d usage chunks, want one: %s", count, response)
+	}
+}
