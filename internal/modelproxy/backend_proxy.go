@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright © 2026 Enrico Weigelt, metux IT consult
+
+package modelproxy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func newProviderBackend(prov *Provider) (Backend, error) {
+	cfg := OpenAIBackendConfig{
+		BaseURL: prov.BaseURL, APIKey: prov.APIKey,
+		Client: newProviderHTTPClient(prov), UserAgent: prov.UserAgent,
+	}
+	if prov.Type == "opencode-zen" || strings.HasPrefix(prov.ID, "zen-") {
+		return NewOpenCodeZenBackend(cfg)
+	}
+	return NewOpenAIBackend(cfg)
+}
+
+func newProviderHTTPClient(prov *Provider) *http.Client {
+	responseHeaderTimeout := 30 * time.Second
+	if prov.ResponseHeaderTimeout > 0 {
+		responseHeaderTimeout = prov.ResponseHeaderTimeout
+	}
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout: 10 * time.Second, KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ResponseHeaderTimeout: responseHeaderTimeout,
+		ExpectContinueTimeout: 1 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+	}
+	return &http.Client{Transport: transport}
+}
+
+func providerRequestTimeout(prov *Provider) time.Duration {
+	if prov.Timeout > 0 {
+		return prov.Timeout
+	}
+	if prov.Type == "opencode-zen" || strings.HasPrefix(prov.ID, "zen-") {
+		return 15 * time.Second
+	}
+	return 30 * time.Second
+}
+
+func openAIInvocationMetadata(r *http.Request, sessionID string) map[string]string {
+	metadata := make(map[string]string)
+	if userAgent := headerFrom(r, "User-Agent"); userAgent != "" {
+		metadata[InvocationMetadataOpenCodeUserAgent] = userAgent
+	}
+	clientSessionID := headerFrom(r, "x-opencode-session-id")
+	if clientSessionID == "" {
+		clientSessionID = headerFrom(r, "x-opencode-session")
+	}
+	if clientSessionID == "" {
+		clientSessionID = headerFrom(r, "X-Session-Id")
+	}
+	if clientSessionID == "" {
+		clientSessionID = sessionID
+	}
+	if clientSessionID != "" {
+		metadata[InvocationMetadataOpenCodeSessionID] = clientSessionID
+		metadata[InvocationMetadataClientSessionID] = clientSessionID
+	}
+	if value := headerFrom(r, "x-opencode-client"); value != "" {
+		metadata[InvocationMetadataOpenCodeClient] = value
+	}
+	if value := headerFrom(r, "x-opencode-project"); value != "" {
+		metadata[InvocationMetadataOpenCodeProject] = value
+	}
+	if value := headerFrom(r, "x-opencode-request"); value != "" {
+		metadata[InvocationMetadataOpenCodeRequest] = value
+	}
+	return metadata
+}
+
+// forwardChatUnary executes non-streaming requests through the normalized
+// Backend boundary. Streaming remains on the legacy relay path until its
+// event-to-SSE frontend is migrated separately.
+func (p *Proxy) forwardChatUnary(w http.ResponseWriter, r *http.Request, prov *Provider, model string, body []byte, ship, requestedModel string, effectiveLimit int, sessionID string) {
+	inv, streaming, err := decodeOpenAIChatRequest(body)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if streaming {
+		p.forwardChat(w, r, prov, model, body, true, ship, requestedModel, effectiveLimit, sessionID)
+		return
+	}
+	backend := p.backends[prov.ID]
+	if backend == nil {
+		p.forwardChat(w, r, prov, model, body, false, ship, requestedModel, effectiveLimit, sessionID)
+		return
+	}
+	inv.Model = model
+	inv.ReplaySafe = true
+	inv.Metadata = openAIInvocationMetadata(r, sessionID)
+
+	attempts := prov.MaxRetries + 1
+	if p.getStrategyForModel(requestedModel) != nil && attempts < 2 {
+		attempts = 2
+	}
+	retries := 0
+	startTime := time.Now()
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if !p.waitForSaturationGate(r.Context(), prov.ID) {
+			p.tracker.record(ship, prov.ID, requestedModel, nil, retries, true)
+			writeErr(w, http.StatusServiceUnavailable, fmt.Sprintf("provider %s saturated, request cancelled", prov.ID))
+			return
+		}
+		ctx := r.Context()
+		cancel := func() {}
+		if timeout := providerRequestTimeout(prov); timeout > 0 {
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+		}
+		response, invokeErr := backend.Invoke(ctx, inv)
+		cancel()
+		if invokeErr != nil {
+			if r.Context().Err() != nil {
+				p.tracker.record(ship, prov.ID, requestedModel, nil, retries, true)
+				return
+			}
+			providerErr, ok := IsProviderError(invokeErr)
+			if !ok {
+				switch {
+				case errors.Is(invokeErr, context.DeadlineExceeded):
+					providerErr = ProviderError{Kind: ProviderErrorTimeout, Message: invokeErr.Error(), Retryable: true, Cause: invokeErr}
+				case errors.Is(invokeErr, context.Canceled):
+					providerErr = ProviderError{Kind: ProviderErrorUnavailable, Message: invokeErr.Error(), Retryable: true, Cause: invokeErr}
+				default:
+					providerErr = ProviderError{Kind: ProviderErrorInternal, Message: invokeErr.Error(), Cause: invokeErr}
+				}
+			}
+			status := providerHTTPStatus(providerErr)
+			isSaturation := providerErr.Kind == ProviderErrorRateLimited || retryableErrorText(providerErr.Message)
+			isServerError := status >= 500 && status < 600
+			isUpstreamFault := upstreamFaultText(providerErr.Message)
+			isNotFound := status == http.StatusNotFound
+			if (isUpstreamFault || isNotFound) && attempts < 2 {
+				attempts = 2
+				p.logf("%s/%s: HTTP %d/upstream fault on attempt 1 — extending budget to 2 attempts", ship, prov.ID, status)
+			}
+			strat := p.getStrategyForModel(requestedModel)
+			if attempt < attempts && (providerErr.Retryable || isSaturation || isUpstreamFault || isNotFound) {
+				if isSaturation {
+					p.recordSaturationDelay(prov, providerErr.RetryAfter)
+				}
+				shouldReroute := strat != nil && (isSaturation || isServerError || isUpstreamFault || isNotFound)
+				if shouldReroute {
+					p.logf("%s/%s: provider failure on model %s — trying next model in strategy %s", ship, prov.ID, model, strat.Name)
+					p.checkCircuitBreaker(strat, model)
+					strat.mu.Lock()
+					if cb := strat.CircuitBreakers[model]; cb != nil {
+						cb.mu.Lock()
+						cb.State = CircuitBreakerOpen
+						cb.LastStateChange = time.Now()
+						cb.mu.Unlock()
+					}
+					strat.mu.Unlock()
+					newModel, newProv, routeErr := p.routeStrategyModel(strat, sessionID, requestedModel)
+					if routeErr == nil && newProv != nil && newModel != model {
+						p.logf("%s/%s: switched to model %s (provider %s)", ship, prov.ID, newModel, newProv.ID)
+						model, prov = newModel, newProv
+						inv.Model = newModel
+						effectiveLimit = p.strategyModelContextLimit(strat, newModel)
+						if effectiveLimit > 0 {
+							w.Header().Set("X-Context-Limit", strconv.Itoa(effectiveLimit))
+						} else {
+							w.Header().Del("X-Context-Limit")
+						}
+						backend = p.backends[prov.ID]
+						if backend == nil {
+							p.forwardChat(w, r, prov, model, body, false, ship, requestedModel, effectiveLimit, sessionID)
+							return
+						}
+						attempts = prov.MaxRetries + 1
+						if attempts < 2 {
+							attempts = 2
+						}
+						attempt = 0
+						retries = 0
+						continue
+					}
+					p.logf("%s/%s: no alternative model available in strategy %s", ship, prov.ID, strat.Name)
+				}
+				retries++
+				if !isSaturation {
+					if waitErr := waitRetry(r.Context(), time.Duration(prov.RetryDelayMS)*time.Millisecond); waitErr != nil {
+						p.tracker.record(ship, prov.ID, requestedModel, nil, retries, true)
+						writeErr(w, http.StatusServiceUnavailable, waitErr.Error())
+						return
+					}
+				}
+				continue
+			}
+			if isSaturation {
+				p.recordSaturationDelay(prov, providerErr.RetryAfter)
+			}
+			p.tracker.record(ship, prov.ID, requestedModel, nil, retries, true)
+			if strat != nil {
+				p.recordStrategyMetrics(strat, model, time.Since(startTime), 0, invokeErr)
+				p.checkCircuitBreaker(strat, model)
+			}
+			writeProviderError(w, providerErr)
+			return
+		}
+
+		p.clearSaturation(prov.ID)
+		responseBody, encodeErr := encodeOpenAIChatResponse(response)
+		if encodeErr != nil {
+			p.tracker.record(ship, prov.ID, requestedModel, nil, retries, true)
+			writeErr(w, http.StatusBadGateway, "encode backend response: "+encodeErr.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(responseBody)
+		usage := &Usage{PromptTokens: response.Usage.InputTokens, CompletionTokens: response.Usage.OutputTokens}
+		p.tracker.record(ship, prov.ID, requestedModel, usage, retries, false)
+		if strat := p.getStrategyForModel(requestedModel); strat != nil {
+			tokens := response.Usage.TotalTokens
+			if tokens == 0 {
+				tokens = response.Usage.InputTokens + response.Usage.OutputTokens
+			}
+			p.recordStrategyMetrics(strat, model, time.Since(startTime), int(tokens), nil)
+			p.checkCircuitBreaker(strat, model)
+		}
+		return
+	}
+	p.tracker.record(ship, prov.ID, requestedModel, nil, retries, true)
+	if strat := p.getStrategyForModel(requestedModel); strat != nil {
+		p.recordStrategyMetrics(strat, model, time.Since(startTime), 0, fmt.Errorf("retry budget exhausted"))
+		p.checkCircuitBreaker(strat, model)
+	}
+	writeErr(w, http.StatusBadGateway, fmt.Sprintf("upstream %s: retry budget exhausted", prov.ID))
+}
+
+func (p *Proxy) strategyModelContextLimit(strat *StrategyState, modelID string) int {
+	for _, configured := range p.cfg.Strategies {
+		if configured.ID == strat.Name {
+			if model := configured.GetModelByID(modelID); model != nil && model.ContextWindow > 0 {
+				return model.ContextWindow
+			}
+		}
+	}
+	return strat.EffectiveLimit
+}
+
+func (p *Proxy) recordSaturationDelay(prov *Provider, retryAfter time.Duration) {
+	if retryAfter <= 0 {
+		retryAfter = time.Duration(prov.RetryDelayMS) * time.Millisecond
+	}
+	cooldownUntil := time.Now().Add(retryAfter)
+	p.satMu.Lock()
+	if p.sat == nil {
+		p.sat = make(map[string]*saturationState)
+	}
+	p.sat[prov.ID] = &saturationState{providerID: prov.ID, cooldownUntil: cooldownUntil, retryAfter: retryAfter}
+	p.satMu.Unlock()
+	p.logf("provider %s saturated, cooldown until %v (retry-after=%v)", prov.ID, cooldownUntil, retryAfter)
+}
+
+func providerHTTPStatus(providerErr ProviderError) int {
+	if value := providerErr.Metadata["http_status"]; value != "" {
+		if status, err := strconv.Atoi(value); err == nil && status >= 400 && status <= 599 {
+			return status
+		}
+	}
+	switch providerErr.Kind {
+	case ProviderErrorInvalidRequest:
+		return http.StatusBadRequest
+	case ProviderErrorAuthentication:
+		return http.StatusUnauthorized
+	case ProviderErrorRateLimited:
+		return http.StatusTooManyRequests
+	case ProviderErrorTimeout:
+		return http.StatusGatewayTimeout
+	case ProviderErrorUnavailable, ProviderErrorProtocol:
+		return http.StatusBadGateway
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+func writeProviderError(w http.ResponseWriter, providerErr ProviderError) {
+	status := providerHTTPStatus(providerErr)
+	message := providerErr.Message
+	if message == "" {
+		message = providerErr.Error()
+	}
+	errorBody := map[string]any{"message": message}
+	if providerType := providerErr.Metadata["provider_type"]; providerType != "" {
+		errorBody["type"] = providerType
+	}
+	if providerCode := providerErr.Metadata["provider_code"]; providerCode != "" {
+		errorBody["code"] = providerCode
+	}
+	mergeOpenAIExtensionMap(errorBody, providerErr.Extensions)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": errorBody})
+}
