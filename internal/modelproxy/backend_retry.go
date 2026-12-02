@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright © 2026 Enrico Weigelt, metux IT consult
+
+package modelproxy
+
+import (
+	"context"
+	"io"
+	"time"
+)
+
+// RetryPolicy controls transport-independent retries around a Backend.
+// MaxAttempts includes the initial attempt.
+type RetryPolicy struct {
+	MaxAttempts int
+	BaseDelay   time.Duration
+	MaxDelay    time.Duration
+	MaxBufferedEvents int
+}
+
+// RetryMiddleware retries normalized transient provider failures. Invocation
+// retries require ReplaySafe; stream retries are limited to failures before
+// the first content/tool delta has been exposed to the caller.
+func RetryMiddleware(policy RetryPolicy) BackendMiddleware {
+	if policy.MaxAttempts < 1 {
+		policy.MaxAttempts = 1
+	}
+	if policy.BaseDelay < 0 {
+		policy.BaseDelay = 0
+	}
+	if policy.MaxDelay <= 0 {
+		policy.MaxDelay = 30 * time.Second
+	}
+	if policy.MaxBufferedEvents <= 0 {
+		policy.MaxBufferedEvents = 64
+	}
+	return func(next Backend) Backend {
+		return &retryBackend{next: next, policy: policy}
+	}
+}
+
+type retryBackend struct {
+	next   Backend
+	policy RetryPolicy
+}
+
+func (b *retryBackend) Models(ctx context.Context) (ModelCatalog, error) {
+	for attempt := 1; ; attempt++ {
+		catalog, err := b.next.Models(ctx)
+		if err == nil || attempt >= b.policy.MaxAttempts {
+			return catalog, err
+		}
+		providerErr, ok := IsProviderError(err)
+		if !ok || !providerErr.Retryable {
+			return ModelCatalog{}, err
+		}
+		if err := waitRetry(ctx, retryDelay(b.policy, attempt, providerErr)); err != nil {
+			return ModelCatalog{}, err
+		}
+	}
+}
+
+func (b *retryBackend) Invoke(ctx context.Context, inv Invocation) (BackendResponse, error) {
+	if !inv.ReplaySafe || b.policy.MaxAttempts <= 1 {
+		return b.next.Invoke(ctx, inv)
+	}
+	for attempt := 1; ; attempt++ {
+		response, err := b.next.Invoke(ctx, inv)
+		if err == nil || attempt >= b.policy.MaxAttempts {
+			return response, err
+		}
+		providerErr, ok := IsProviderError(err)
+		if !ok || !providerErr.Retryable {
+			return BackendResponse{}, err
+		}
+		if err := waitRetry(ctx, retryDelay(b.policy, attempt, providerErr)); err != nil {
+			return BackendResponse{}, err
+		}
+	}
+}
+
+func (b *retryBackend) Stream(ctx context.Context, inv Invocation) (EventStream, error) {
+	maxAttempts := 1
+	if inv.ReplaySafe {
+		maxAttempts = b.policy.MaxAttempts
+	}
+	stream, attempts, err := b.openStream(ctx, inv, maxAttempts)
+	if err != nil {
+		return nil, err
+	}
+	if maxAttempts <= 1 {
+		return stream, nil
+	}
+	return &retryingEventStream{
+		ctx: ctx, backend: b.next, invocation: inv, policy: b.policy,
+		maxAttempts: maxAttempts, attempts: attempts, current: stream,
+		maxBufferedEvents: b.policy.MaxBufferedEvents,
+	}, nil
+}
+
+func (b *retryBackend) openStream(ctx context.Context, inv Invocation, maxAttempts int) (EventStream, int, error) {
+	for attempt := 1; ; attempt++ {
+		stream, err := b.next.Stream(ctx, inv)
+		if err == nil || attempt >= maxAttempts {
+			return stream, attempt, err
+		}
+		providerErr, ok := IsProviderError(err)
+		if !ok || !providerErr.Retryable {
+			return nil, attempt, err
+		}
+		if err := waitRetry(ctx, retryDelay(b.policy, attempt, providerErr)); err != nil {
+			return nil, attempt, err
+		}
+	}
+}
+
+func retryDelay(policy RetryPolicy, attempt int, providerErr ProviderError) time.Duration {
+	if providerErr.RetryAfter > 0 {
+		if providerErr.RetryAfter > policy.MaxDelay {
+			return policy.MaxDelay
+		}
+		return providerErr.RetryAfter
+	}
+	delay := policy.BaseDelay
+	for i := 1; i < attempt && delay < policy.MaxDelay; i++ {
+		if delay > policy.MaxDelay/2 {
+			return policy.MaxDelay
+		}
+		delay *= 2
+	}
+	if delay > policy.MaxDelay {
+		return policy.MaxDelay
+	}
+	return delay
+}
+
+func waitRetry(ctx context.Context, delay time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+type retryingEventStream struct {
+	ctx        context.Context
+	backend    Backend
+	invocation Invocation
+	policy     RetryPolicy
+	maxAttempts int
+	attempts   int
+	maxBufferedEvents int
+	current    EventStream
+	preContent []StreamEvent
+	pending    []StreamEvent
+	pendingErr error
+	errSent    bool
+	committed  bool
+	terminal   bool
+	closed     bool
+}
+
+func (s *retryingEventStream) Close() error {
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	s.pending = nil
+	s.preContent = nil
+	if s.current != nil {
+		return s.current.Close()
+	}
+	return nil
+}
+
+func (s *retryingEventStream) Recv() (StreamEvent, error) {
+	for {
+		if len(s.pending) > 0 {
+			event := s.pending[0]
+			s.pending = s.pending[1:]
+			return event, nil
+		}
+		if s.pendingErr != nil && !s.errSent {
+			s.errSent = true
+			return nil, s.pendingErr
+		}
+		if s.closed || s.terminal || s.errSent {
+			return nil, io.EOF
+		}
+
+		event, err := s.current.Recv()
+		if err != nil {
+			s.terminal = true
+			s.pending = append(s.pending, s.preContent...)
+			s.preContent = nil
+			s.pendingErr = err
+			continue
+		}
+
+		switch typed := event.(type) {
+		case StreamStarted, StreamNotice, StreamUsageUpdate:
+			if s.committed {
+				return event, nil
+			}
+			if len(s.preContent) >= s.maxBufferedEvents {
+				s.committed = true
+				s.pending = append(s.pending, s.preContent...)
+				s.preContent = nil
+				s.pending = append(s.pending, event)
+			} else {
+				s.preContent = append(s.preContent, event)
+			}
+		case StreamContentDelta, StreamToolCallDelta:
+			if s.committed {
+				return event, nil
+			}
+			s.committed = true
+			s.pending = append(s.pending, s.preContent...)
+			s.preContent = nil
+			s.pending = append(s.pending, event)
+		case StreamFailed:
+			if !s.committed && s.invocation.ReplaySafe && typed.Error.Retryable && s.attempts < s.maxAttempts {
+				retryErr, providerErr := s.retry(typed.Error)
+				if retryErr == nil {
+					continue
+				}
+				s.terminal = true
+				s.preContent = nil
+				if providerErr != nil {
+					s.pending = append(s.pending, StreamFailed{Error: *providerErr})
+					continue
+				}
+				return nil, retryErr
+			}
+			s.terminal = true
+			s.pending = append(s.pending, s.preContent...)
+			s.preContent = nil
+			s.pending = append(s.pending, event)
+		case StreamCompleted:
+			s.terminal = true
+			s.pending = append(s.pending, s.preContent...)
+			s.preContent = nil
+			s.pending = append(s.pending, event)
+		default:
+			if s.committed {
+				return event, nil
+			}
+			s.committed = true
+			s.pending = append(s.pending, s.preContent...)
+			s.preContent = nil
+			s.pending = append(s.pending, event)
+		}
+	}
+}
+
+// retry replaces a failed pre-content stream. A provider error from stream
+// setup is returned as a terminal event; local/context errors remain Go errors.
+func (s *retryingEventStream) retry(failure ProviderError) (error, *ProviderError) {
+	if s.current != nil {
+		_ = s.current.Close()
+		s.current = nil
+	}
+	lastProviderErr := failure
+	for s.attempts < s.maxAttempts {
+		if err := waitRetry(s.ctx, retryDelay(s.policy, s.attempts, lastProviderErr)); err != nil {
+			return err, nil
+		}
+		s.attempts++
+		stream, err := s.backend.Stream(s.ctx, s.invocation)
+		if err == nil {
+			s.current = stream
+			s.preContent = nil
+			return nil, nil
+		}
+		providerErr, ok := IsProviderError(err)
+		if !ok {
+			return err, nil
+		}
+		lastProviderErr = providerErr
+		if !providerErr.Retryable || s.attempts >= s.maxAttempts {
+			return nil, &lastProviderErr
+		}
+	}
+	return nil, &lastProviderErr
+}
