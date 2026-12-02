@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright © 2026 Enrico Weigelt, metux IT consult
+
+package modelproxy
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+// Backend is a transport-independent provider execution boundary. Implementors
+// own provider protocol translation and may use HTTP, an SDK, a local process,
+// or another transport internally. Callers must not depend on that transport.
+type Backend interface {
+	Models(context.Context) (ModelCatalog, error)
+	Invoke(context.Context, Invocation) (BackendResponse, error)
+	Stream(context.Context, Invocation) (EventStream, error)
+}
+
+// BackendMiddleware decorates a Backend with transport-independent policy.
+// Middleware is applied in declaration order: the first item is outermost.
+type BackendMiddleware func(Backend) Backend
+
+// WrapBackend composes middleware around a backend without prescribing a
+// transport. Nil middleware entries are ignored.
+func WrapBackend(backend Backend, middleware ...BackendMiddleware) Backend {
+	for i := len(middleware) - 1; i >= 0; i-- {
+		if middleware[i] != nil {
+			backend = middleware[i](backend)
+		}
+	}
+	return backend
+}
+
+// ModelCatalog is the provider's normalized model discovery result.
+type ModelCatalog struct {
+	Models []BackendModel
+}
+
+// BackendModel describes a model without provider wire-format fields.
+type BackendModel struct {
+	ID           string
+	DisplayName  string
+	ContextLimit int
+	OutputLimit  int
+	Capabilities []string
+	Metadata     map[string]string
+}
+
+// Invocation is the normalized input to a model backend. ReplaySafe must be
+// explicitly set before middleware may transparently replay the invocation.
+type Invocation struct {
+	Model      string
+	Messages   []BackendMessage
+	Tools      []ToolDefinition
+	Options    GenerationOptions
+	ReplaySafe bool
+	Metadata   map[string]string
+}
+
+// BackendMessage is one role-bearing conversation item.
+type BackendMessage struct {
+	Role  string
+	Parts []InputPart
+}
+
+// InputPart is a transport-neutral input modality.
+type InputPart struct {
+	Kind     PartKind
+	Text     string
+	URI      string
+	MIMEType string
+	Data     []byte
+}
+
+// ResponsePart is a transport-neutral output modality.
+type ResponsePart struct {
+	Kind     PartKind
+	Text     string
+	ToolCall *ToolCall
+	URI      string
+	MIMEType string
+	Data     []byte
+}
+
+// PartKind identifies the semantic content of an input or output part.
+type PartKind string
+
+const (
+	PartText  PartKind = "text"
+	PartImage PartKind = "image"
+	PartAudio PartKind = "audio"
+	PartVideo PartKind = "video"
+	PartFile  PartKind = "file"
+)
+
+// ToolDefinition describes a callable tool independently of a provider's
+// request schema.
+type ToolDefinition struct {
+	Name        string
+	Description string
+	Parameters  map[string]any
+}
+
+// ToolCall is a normalized tool invocation returned by a backend.
+type ToolCall struct {
+	ID        string
+	Name      string
+	Arguments string
+}
+
+// GenerationOptions contains provider-neutral generation controls.
+type GenerationOptions struct {
+	MaxOutputTokens int
+	Temperature     *float64
+	TopP            *float64
+	Stop            []string
+	Seed            *int64
+}
+
+// BackendResponse is a complete normalized model response.
+type BackendResponse struct {
+	ID           string
+	Model        string
+	Parts        []ResponsePart
+	Usage        TokenUsage
+	FinishReason string
+	Metadata     map[string]string
+}
+
+// TokenUsage records normalized token accounting.
+type TokenUsage struct {
+	InputTokens  int64
+	OutputTokens int64
+	TotalTokens  int64
+}
+
+// ProviderErrorKind classifies a normalized provider failure.
+type ProviderErrorKind string
+
+const (
+	ProviderErrorInvalidRequest ProviderErrorKind = "invalid_request"
+	ProviderErrorAuthentication ProviderErrorKind = "authentication"
+	ProviderErrorRateLimited    ProviderErrorKind = "rate_limited"
+	ProviderErrorUnavailable    ProviderErrorKind = "unavailable"
+	ProviderErrorTimeout        ProviderErrorKind = "timeout"
+	ProviderErrorProtocol       ProviderErrorKind = "protocol"
+	ProviderErrorInternal       ProviderErrorKind = "internal"
+)
+
+// ProviderError is the normalized error returned by Backend.Invoke and
+// delivered by StreamFailed. Retryable is a classification hint; middleware
+// must also enforce replay-safety, cancellation, and its own retry budget.
+type ProviderError struct {
+	Kind       ProviderErrorKind
+	Message    string
+	Retryable  bool
+	RetryAfter time.Duration
+	Cause      error
+	Metadata   map[string]string
+}
+
+func (e ProviderError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	if e.Kind != "" {
+		return string(e.Kind)
+	}
+	return "provider error"
+}
+
+func (e ProviderError) Unwrap() error {
+	return e.Cause
+}
+
+// EventStream exposes normalized events after stream setup succeeds. Provider
+// failures are StreamFailed events, not Recv errors. Exactly one terminal
+// StreamCompleted or StreamFailed event is followed by io.EOF. Non-EOF Recv
+// errors are reserved for local stream-consumption failures and cancellation.
+type EventStream interface {
+	Recv() (StreamEvent, error)
+	Close() error
+}
+
+// StreamEvent is a closed set of normalized stream events. The unexported
+// marker prevents adapters from introducing transport-specific event types.
+type StreamEvent interface {
+	isStreamEvent()
+}
+
+// StreamStarted carries response identity before output deltas, when known.
+type StreamStarted struct {
+	ID       string
+	Model    string
+	Metadata map[string]string
+}
+
+func (StreamStarted) isStreamEvent() {}
+
+// StreamContentDelta carries incremental content of any supported modality.
+type StreamContentDelta struct {
+	Index int
+	Part  ResponsePart
+}
+
+func (StreamContentDelta) isStreamEvent() {}
+
+// StreamToolCallDelta carries an incremental tool-call update.
+type StreamToolCallDelta struct {
+	Index           int
+	ID              string
+	Name            string
+	ArgumentsDelta  string
+}
+
+func (StreamToolCallDelta) isStreamEvent() {}
+
+// StreamUsageUpdate carries updated cumulative usage information.
+type StreamUsageUpdate struct {
+	Usage TokenUsage
+}
+
+func (StreamUsageUpdate) isStreamEvent() {}
+
+// StreamNotice reports a nonterminal provider condition. It does not complete
+// the stream and must not be interpreted as permission to retry automatically.
+type StreamNotice struct {
+	Error ProviderError
+}
+
+func (StreamNotice) isStreamEvent() {}
+
+// StreamFailed is the terminal provider-declared failure event.
+type StreamFailed struct {
+	Error ProviderError
+}
+
+func (StreamFailed) isStreamEvent() {}
+
+// StreamCompleted is the terminal successful completion event.
+type StreamCompleted struct {
+	FinishReason string
+	Usage        TokenUsage
+}
+
+func (StreamCompleted) isStreamEvent() {}
+
+// IsProviderError reports whether err is or wraps a normalized ProviderError.
+func IsProviderError(err error) (ProviderError, bool) {
+	var providerErr ProviderError
+	if errors.As(err, &providerErr) {
+		return providerErr, true
+	}
+	return ProviderError{}, false
+}
