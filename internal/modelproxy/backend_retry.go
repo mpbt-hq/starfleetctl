@@ -6,6 +6,7 @@ package modelproxy
 import (
 	"context"
 	"io"
+	"sync/atomic"
 	"time"
 )
 
@@ -164,9 +165,13 @@ type retryingEventStream struct {
 	pending    []StreamEvent
 	pendingErr error
 	errSent    bool
-	committed  bool
+	committed  atomic.Bool
 	terminal   bool
 	closed     bool
+}
+
+func (s *retryingEventStream) Commit() {
+	s.committed.Store(true)
 }
 
 func (s *retryingEventStream) Close() error {
@@ -205,14 +210,24 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 			s.pendingErr = err
 			continue
 		}
+		if s.committed.Load() && len(s.preContent) > 0 {
+			s.pending = append(s.pending, s.preContent...)
+			s.preContent = nil
+			s.pending = append(s.pending, event)
+			switch event.(type) {
+			case StreamFailed, StreamCompleted:
+				s.terminal = true
+			}
+			continue
+		}
 
 		switch typed := event.(type) {
 		case StreamStarted, StreamNotice, StreamUsageUpdate:
-			if s.committed {
+			if s.committed.Load() {
 				return event, nil
 			}
 			if len(s.preContent) >= s.maxBufferedEvents {
-				s.committed = true
+				s.committed.Store(true)
 				s.pending = append(s.pending, s.preContent...)
 				s.preContent = nil
 				s.pending = append(s.pending, event)
@@ -228,7 +243,7 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 			s.preContent = nil
 			s.pending = append(s.pending, event)
 		case StreamFailed:
-			if !s.committed && s.invocation.ReplaySafe && typed.Error.Retryable && s.attempts < s.maxAttempts {
+			if !s.committed.Load() && s.invocation.ReplaySafe && typed.Error.Retryable && s.attempts < s.maxAttempts {
 				retryErr, providerErr := s.retry(typed.Error)
 				if retryErr == nil {
 					continue
