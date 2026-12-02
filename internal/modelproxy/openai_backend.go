@@ -517,8 +517,7 @@ func (s *openAIEventStream) nextFrame() (string, error) {
 		line := s.scanner.Text()
 		if line == "" {
 			if len(data) > 0 {
-				return strings.Join(data, "
-"), nil
+				return strings.Join(data, "\n"), nil
 			}
 			continue
 		}
@@ -534,8 +533,7 @@ func (s *openAIEventStream) nextFrame() (string, error) {
 		return "", err
 	}
 	if len(data) > 0 {
-		return strings.Join(data, "
-"), nil
+		return strings.Join(data, "\n"), nil
 	}
 	return "", io.EOF
 }
