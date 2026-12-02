@@ -197,6 +197,13 @@ func (e ProviderError) Unwrap() error {
 // failures are StreamFailed events, not Recv errors. Exactly one terminal
 // StreamCompleted or StreamFailed event is followed by io.EOF. Non-EOF Recv
 // errors are reserved for local stream-consumption failures and cancellation.
+// CommitAwareEventStream lets a caller tell retry middleware that downstream
+// output has been committed (for example, by sending an SSE keepalive). After
+// Commit, a later provider failure is terminal even if no content delta arrived.
+type CommitAwareEventStream interface {
+	Commit()
+}
+
 type EventStream interface {
 	Recv() (StreamEvent, error)
 	Close() error
