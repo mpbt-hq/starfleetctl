@@ -1016,9 +1016,9 @@ func (s *openAIEventStream) Recv() (StreamEvent, error) {
 			}
 			s.terminal = true
 			if errors.Is(err, io.EOF) {
-				return StreamFailed{Error: ProviderError{Kind: ProviderErrorUnavailable, Message: "stream ended before [DONE]", Retryable: true, Cause: io.EOF}}, nil
+				return StreamFailed{Error: ProviderError{Kind: ProviderErrorUnavailable, Message: "stream ended before [DONE]", Retryable: true, Cause: io.EOF, Metadata: map[string]string{"code": "stream_interrupted"}}}, nil
 			}
-			return StreamFailed{Error: ProviderError{Kind: ProviderErrorUnavailable, Message: "read provider stream", Retryable: true, Cause: err}, Frame: frame.Metadata}, nil
+			return StreamFailed{Error: ProviderError{Kind: ProviderErrorUnavailable, Message: "read provider stream", Retryable: true, Cause: err, Metadata: map[string]string{"code": "stream_interrupted"}}, Frame: frame.Metadata}, nil
 		}
 		if frame.Data == "" {
 			continue

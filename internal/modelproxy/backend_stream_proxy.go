@@ -46,6 +46,11 @@ func (p *Proxy) forwardChatStream(w http.ResponseWriter, r *http.Request, prov *
 	inv.Metadata = openAIInvocationMetadata(r, sessionID)
 	startTime := time.Now()
 	retries := 0
+	attemptBudget := prov.MaxRetries + 1
+	if p.getStrategyForModel(requestedModel) != nil && attemptBudget < 2 {
+		attemptBudget = 2
+	}
+	sameProviderAttempt := 1
 
 	for {
 		if !p.waitForSaturationGate(r.Context(), prov.ID) {
@@ -59,11 +64,14 @@ func (p *Proxy) forwardChatStream(w http.ResponseWriter, r *http.Request, prov *
 			return
 		}
 
-		attempts := prov.MaxRetries + 1
-		if attempts < 2 {
-			// A pre-content failure gets one bounded recovery attempt, matching
-			// the legacy SSE relay's single-attempt extension.
-			attempts = 2
+		attempts := attemptBudget - sameProviderAttempt + 1
+		if attempts < 1 {
+			attempts = 1
+		}
+		if p.getStrategyForModel(requestedModel) != nil {
+			// Strategy routes must expose pre-content failures to the proxy so
+			// it can switch models before retrying the same provider.
+			attempts = 1
 		}
 		policy := RetryPolicy{
 			MaxAttempts: attempts,
@@ -72,6 +80,7 @@ func (p *Proxy) forwardChatStream(w http.ResponseWriter, r *http.Request, prov *
 			MaxBufferedEvents: 64,
 			OnRetry: func(_ int, providerErr ProviderError) {
 				retries++
+				sameProviderAttempt++
 				if providerErr.Kind == ProviderErrorRateLimited {
 					p.recordSaturationDelay(prov, providerErr.RetryAfter)
 				}
@@ -97,9 +106,30 @@ func (p *Proxy) forwardChatStream(w http.ResponseWriter, r *http.Request, prov *
 					inv.Model = model
 					effectiveLimit = p.strategyModelContextLimit(strat, model)
 					setContextLimitHeader(w, effectiveLimit)
+					attemptBudget = prov.MaxRetries + 1
+					if attemptBudget < 2 {
+						attemptBudget = 2
+					}
+					sameProviderAttempt = 1
 					retries = 0
 					continue
 				}
+			}
+			status := providerHTTPStatus(providerErr)
+			if attemptBudget == 1 && (status == http.StatusNotFound || upstreamFaultText(providerErr.Message)) {
+				attemptBudget = 2
+			}
+			if sameProviderAttempt < attemptBudget && shouldRetryStreamSetupError(providerErr) {
+				if providerErr.Kind == ProviderErrorRateLimited {
+					p.recordSaturationDelay(prov, providerErr.RetryAfter)
+				} else if err := waitRetry(r.Context(), streamRetryDelay(prov, providerErr)); err != nil {
+					p.tracker.record(ship, prov.ID, requestedModel, nil, retries, true)
+					writeErr(w, http.StatusServiceUnavailable, err.Error())
+					return
+				}
+				sameProviderAttempt++
+				retries++
+				continue
 			}
 			p.tracker.record(ship, prov.ID, requestedModel, nil, retries, true)
 			if strat != nil && !metricsRecorded {
@@ -115,7 +145,7 @@ func (p *Proxy) forwardChatStream(w http.ResponseWriter, r *http.Request, prov *
 		if result.precommitFailure != nil {
 			providerErr := *result.precommitFailure
 			strat := p.getStrategyForModel(requestedModel)
-			if strat != nil && shouldRerouteStreamError(providerErr) {
+			if strat != nil && isStreamInterruption(providerErr) {
 				p.recordStrategyMetrics(strat, model, time.Since(startTime), usageTokenCount(result.usage), providerErr)
 				p.checkCircuitBreaker(strat, model)
 				metricsRecorded = true
@@ -125,9 +155,29 @@ func (p *Proxy) forwardChatStream(w http.ResponseWriter, r *http.Request, prov *
 					inv.Model = model
 					effectiveLimit = p.strategyModelContextLimit(strat, model)
 					setContextLimitHeader(w, effectiveLimit)
+					attemptBudget = prov.MaxRetries + 1
+					if attemptBudget < 2 {
+						attemptBudget = 2
+					}
+					sameProviderAttempt = 1
 					retries = 0
 					continue
 				}
+			}
+			if attemptBudget == 1 && retryableStreamEventError(providerErr) {
+				attemptBudget = 2
+			}
+			if sameProviderAttempt < attemptBudget && retryableStreamEventError(providerErr) {
+				if providerErr.Kind == ProviderErrorRateLimited {
+					p.recordSaturationDelay(prov, providerErr.RetryAfter)
+				} else if err := waitRetry(r.Context(), streamRetryDelay(prov, providerErr)); err != nil {
+					p.tracker.record(ship, prov.ID, requestedModel, result.usage, retries, true)
+					writeErr(w, http.StatusServiceUnavailable, err.Error())
+					return
+				}
+				sameProviderAttempt++
+				retries++
+				continue
 			}
 			writeBackendStreamFailure(w, result, providerErr)
 			result.failed = true
@@ -175,6 +225,34 @@ func normalizeBackendStreamError(err error) ProviderError {
 	}
 }
 
+func shouldRetryStreamSetupError(providerErr ProviderError) bool {
+	status := providerHTTPStatus(providerErr)
+	return providerErr.Retryable || providerErr.Kind == ProviderErrorRateLimited ||
+		status == http.StatusNotFound || (status >= 500 && status < 600) ||
+		upstreamFaultText(providerErr.Message)
+}
+
+func retryableStreamEventError(providerErr ProviderError) bool {
+	return providerErr.Retryable || providerErr.Kind == ProviderErrorRateLimited ||
+		retryableErrorText(providerErr.Message) || upstreamFaultText(providerErr.Message)
+}
+
+func isStreamInterruption(providerErr ProviderError) bool {
+	if providerErr.Metadata["code"] == "stream_interrupted" {
+		return true
+	}
+	message := strings.ToLower(providerErr.Message)
+	return strings.Contains(message, "stream ended before [done]") ||
+		strings.Contains(message, "read provider stream")
+}
+
+func streamRetryDelay(prov *Provider, providerErr ProviderError) time.Duration {
+	if providerErr.RetryAfter > 0 {
+		return providerErr.RetryAfter
+	}
+	return time.Duration(prov.RetryDelayMS) * time.Millisecond
+}
+
 func shouldRerouteStreamError(providerErr ProviderError) bool {
 	status := providerHTTPStatus(providerErr)
 	return providerErr.Kind == ProviderErrorRateLimited ||
@@ -185,8 +263,13 @@ func shouldRerouteStreamError(providerErr ProviderError) bool {
 
 func (p *Proxy) rerouteStreamStrategy(strat *StrategyState, failedModel, sessionID, requestedModel, ship string, failedProvider *Provider) (string, *Provider, bool) {
 	strat.mu.Lock()
-	if breaker := strat.CircuitBreakers[failedModel]; breaker != nil {
+	breaker := strat.CircuitBreakers[failedModel]
+	oldState := CircuitBreakerClosed
+	oldStateChange := time.Time{}
+	if breaker != nil {
 		breaker.mu.Lock()
+		oldState = breaker.State
+		oldStateChange = breaker.LastStateChange
 		breaker.State = CircuitBreakerOpen
 		breaker.LastStateChange = time.Now()
 		breaker.mu.Unlock()
@@ -195,6 +278,12 @@ func (p *Proxy) rerouteStreamStrategy(strat *StrategyState, failedModel, session
 
 	model, provider, err := p.routeStrategyModel(strat, sessionID, requestedModel)
 	if err != nil || provider == nil || model == failedModel {
+		if breaker != nil {
+			breaker.mu.Lock()
+			breaker.State = oldState
+			breaker.LastStateChange = oldStateChange
+			breaker.mu.Unlock()
+		}
 		p.logf("%s/%s: no alternative model available in strategy %s", ship, failedProvider.ID, strat.Name)
 		return "", nil, false
 	}
@@ -312,12 +401,12 @@ func (p *Proxy) pipeBackendEventStream(w http.ResponseWriter, r *http.Request, s
 		case read, ok := <-reads:
 			if !ok {
 				if !committed {
-					providerErr := ProviderError{Kind: ProviderErrorUnavailable, Message: "model-proxy: stream ended before completion", Retryable: true, Cause: io.EOF}
+					providerErr := ProviderError{Kind: ProviderErrorUnavailable, Message: "model-proxy: stream ended before completion", Retryable: true, Cause: io.EOF, Metadata: map[string]string{"code": "stream_interrupted"}}
 					result.precommitFailure = &providerErr
 					return result
 				}
 				if err := writeBackendStreamFailure(w, result, ProviderError{
-					Kind: ProviderErrorUnavailable, Message: "model-proxy: stream interrupted before completion",
+					Kind: ProviderErrorUnavailable, Message: "model-proxy: stream interrupted before completion", Metadata: map[string]string{"code": "stream_interrupted"},
 				}); err != nil {
 					result.localErr = err
 				}
@@ -327,12 +416,12 @@ func (p *Proxy) pipeBackendEventStream(w http.ResponseWriter, r *http.Request, s
 			if read.err != nil {
 				if errors.Is(read.err, io.EOF) {
 					if !committed {
-						providerErr := ProviderError{Kind: ProviderErrorUnavailable, Message: "model-proxy: stream ended before completion", Retryable: true, Cause: io.EOF}
+						providerErr := ProviderError{Kind: ProviderErrorUnavailable, Message: "model-proxy: stream ended before completion", Retryable: true, Cause: io.EOF, Metadata: map[string]string{"code": "stream_interrupted"}}
 						result.precommitFailure = &providerErr
 						return result
 					}
 					if err := writeBackendStreamFailure(w, result, ProviderError{
-						Kind: ProviderErrorUnavailable, Message: "model-proxy: stream interrupted before completion",
+						Kind: ProviderErrorUnavailable, Message: "model-proxy: stream interrupted before completion", Metadata: map[string]string{"code": "stream_interrupted"},
 					}); err != nil {
 						result.localErr = err
 					}
