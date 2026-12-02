@@ -375,8 +375,33 @@ func (c *openAIToolCall) UnmarshalJSON(data []byte) error {
 }
 
 type openAIFunctionCall struct {
-	Name      string `json:"name,omitempty"`
-	Arguments string `json:"arguments,omitempty"`
+	Name       string       `json:"name,omitempty"`
+	Arguments  string       `json:"arguments,omitempty"`
+	Extensions ExtensionBag `json:"-"`
+}
+
+func (f openAIFunctionCall) MarshalJSON() ([]byte, error) {
+	type plain openAIFunctionCall
+	body, err := json.Marshal(plain(f))
+	if err != nil {
+		return nil, err
+	}
+	return mergeOpenAIExtensionObject(body, f.Extensions)
+}
+
+func (f *openAIFunctionCall) UnmarshalJSON(data []byte) error {
+	type plain openAIFunctionCall
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	extensions, err := decodeOpenAIExtensions(data, "name", "arguments")
+	if err != nil {
+		return err
+	}
+	*f = openAIFunctionCall(decoded)
+	f.Extensions = extensions
+	return nil
 }
 
 func mergeOpenAIExtensionObject(body []byte, extensions ExtensionBag, reservedKeys ...string) ([]byte, error) {
@@ -457,7 +482,9 @@ func openAIRequest(inv Invocation, stream bool) (openAIChatRequest, error) {
 		for _, call := range message.ToolCalls {
 			wire.ToolCalls = append(wire.ToolCalls, openAIToolCall{
 				ID: call.ID, Type: "function", Extensions: call.Extensions,
-				Function: openAIFunctionCall{Name: call.Name, Arguments: call.Arguments},
+				Function: openAIFunctionCall{
+					Name: call.Name, Arguments: call.Arguments, Extensions: call.FunctionExtensions,
+				},
 			})
 		}
 		content, err := encodeOpenAIInputParts(message.Parts)
@@ -582,7 +609,7 @@ func (b *OpenAIBackend) Invoke(ctx context.Context, inv Invocation) (BackendResp
 		for _, call := range message.ToolCalls {
 			parts = append(parts, ResponsePart{Kind: PartToolCall, ToolCall: &ToolCall{
 				ID: call.ID, Name: call.Function.Name, Arguments: call.Function.Arguments,
-				Extensions: call.Extensions,
+				Extensions: call.Extensions, FunctionExtensions: call.Function.Extensions,
 			}})
 		}
 		logprobs, err := decodeOpenAIValue(choice.Logprobs)
@@ -627,9 +654,25 @@ type openAIResponseMessage struct {
 }
 
 type openAIUsage struct {
-	PromptTokens     int64 `json:"prompt_tokens"`
-	CompletionTokens int64 `json:"completion_tokens"`
-	TotalTokens      int64 `json:"total_tokens"`
+	PromptTokens     int64        `json:"prompt_tokens"`
+	CompletionTokens int64        `json:"completion_tokens"`
+	TotalTokens      int64        `json:"total_tokens"`
+	Extensions       ExtensionBag `json:"-"`
+}
+
+func (u *openAIUsage) UnmarshalJSON(data []byte) error {
+	type plain openAIUsage
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	extensions, err := decodeOpenAIExtensions(data, "prompt_tokens", "completion_tokens", "total_tokens")
+	if err != nil {
+		return err
+	}
+	*u = openAIUsage(decoded)
+	u.Extensions = extensions
+	return nil
 }
 
 func normalizeOpenAIUsage(usage openAIUsage) TokenUsage {
@@ -637,7 +680,10 @@ func normalizeOpenAIUsage(usage openAIUsage) TokenUsage {
 	if total == 0 {
 		total = usage.PromptTokens + usage.CompletionTokens
 	}
-	return TokenUsage{InputTokens: usage.PromptTokens, OutputTokens: usage.CompletionTokens, TotalTokens: total}
+	return TokenUsage{
+		InputTokens: usage.PromptTokens, OutputTokens: usage.CompletionTokens,
+		TotalTokens: total, Extensions: usage.Extensions,
+	}
 }
 
 func decodeOpenAIExtensions(raw []byte, knownFields ...string) (ExtensionBag, error) {
@@ -909,6 +955,7 @@ type openAIEventStream struct {
 	started          bool
 	finishReasons    map[int]string
 	finishExtensions map[int]ExtensionBag
+	finishLogprobs   map[int]any
 	extensions       ExtensionBag
 	usage            TokenUsage
 	lastEventID      string
@@ -974,7 +1021,7 @@ func (s *openAIEventStream) completedChoices() []StreamChoiceCompletion {
 	for _, index := range indices {
 		choices = append(choices, StreamChoiceCompletion{
 			Index: index, FinishReason: s.finishReasons[index],
-			Extensions: s.finishExtensions[index],
+			Logprobs: s.finishLogprobs[index], Extensions: s.finishExtensions[index],
 		})
 	}
 	return choices
@@ -1092,6 +1139,7 @@ func (s *openAIEventStream) decodeFrame(frame openAISSEFrame) (StreamEvent, bool
 		var choice struct {
 			Index        int             `json:"index"`
 			FinishReason *string         `json:"finish_reason"`
+			Logprobs     json.RawMessage `json:"logprobs"`
 			Delta        json.RawMessage `json:"delta"`
 		}
 		if err := json.Unmarshal(rawChoice, &choice); err != nil {
@@ -1105,23 +1153,28 @@ func (s *openAIEventStream) decodeFrame(frame openAISSEFrame) (StreamEvent, bool
 			s.terminal = true
 			return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream choice extensions", Cause: err}, Frame: frame.Metadata}, true
 		}
+		logprobs, err := decodeOpenAIValue(choice.Logprobs)
+		if err != nil {
+			s.pending = nil
+			s.terminal = true
+			return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream logprobs", Cause: err}, Frame: frame.Metadata}, true
+		}
 		if choice.FinishReason != nil {
 			if s.finishReasons == nil {
 				s.finishReasons = make(map[int]string)
 				s.finishExtensions = make(map[int]ExtensionBag)
+				s.finishLogprobs = make(map[int]any)
 			}
 			s.finishReasons[choice.Index] = *choice.FinishReason
 			s.finishExtensions[choice.Index] = choiceExtensions
+			s.finishLogprobs[choice.Index] = logprobs
 		}
 		var delta struct {
 			Content   json.RawMessage `json:"content"`
 			ToolCalls []struct {
-				Index    int    `json:"index"`
-				ID       string `json:"id"`
-				Function struct {
-					Name      string `json:"name"`
-					Arguments string `json:"arguments"`
-				} `json:"function"`
+				Index    int                `json:"index"`
+				ID       string             `json:"id"`
+				Function openAIFunctionCall `json:"function"`
 			} `json:"tool_calls"`
 		}
 		if len(choice.Delta) > 0 && !bytes.Equal(choice.Delta, []byte("null")) {
@@ -1140,7 +1193,8 @@ func (s *openAIEventStream) decodeFrame(frame openAISSEFrame) (StreamEvent, bool
 			}
 			for _, part := range parts {
 				s.pending = append(s.pending, StreamContentDelta{
-					Index: choice.Index, Part: part, Extensions: choiceExtensions, Frame: frame.Metadata,
+					Index: choice.Index, Part: part, Logprobs: logprobs,
+					Extensions: choiceExtensions, Frame: frame.Metadata,
 				})
 			}
 		}
@@ -1148,6 +1202,7 @@ func (s *openAIEventStream) decodeFrame(frame openAISSEFrame) (StreamEvent, bool
 			s.pending = append(s.pending, StreamToolCallDelta{
 				Index: call.Index, ChoiceIndex: choice.Index, ID: call.ID,
 				Name: call.Function.Name, ArgumentsDelta: call.Function.Arguments,
+				FunctionExtensions: call.Function.Extensions, Logprobs: logprobs,
 				Extensions: choiceExtensions, Frame: frame.Metadata,
 			})
 		}
