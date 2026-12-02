@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -43,7 +44,7 @@ func TestOpenAIBackendModels(t *testing.T) {
 			t.Errorf("Authorization = %q", got)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, \`{"data":[{"id":"model-a","object":"model","created":123,"owned_by":"vendor","display_name":"Model A","context_length":8192,"max_output_tokens":2048,"capabilities":["toolcall"],"metadata":{"family":"test"}},{"id":""}]}\`)
+		fmt.Fprint(w, `{"data":[{"id":"model-a","object":"model","created":123,"owned_by":"vendor","display_name":"Model A","context_length":8192,"max_output_tokens":2048,"capabilities":["toolcall"],"metadata":{"family":"test"}},{"id":""}]}`)
 	}))
 	catalog, err := backend.Models(context.Background())
 	if err != nil {
@@ -84,7 +85,7 @@ func TestOpenAIBackendInvokeNormalizesResponseAndRequest(t *testing.T) {
 			t.Errorf("tools/options = %+v", request)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, \`{"id":"resp-1","model":"model-a","choices":[{"finish_reason":"tool_calls","message":{"content":"hello","tool_calls":[{"id":"call-2","type":"function","function":{"name":"lookup","arguments":"{\\"key\\":\\"value\\"}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}\`)
+		fmt.Fprint(w, `{"id":"resp-1","model":"model-a","choices":[{"finish_reason":"tool_calls","message":{"content":"hello","tool_calls":[{"id":"call-2","type":"function","function":{"name":"lookup","arguments":"{\"key\":\"value\"}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}`)
 	}))
 	inv := Invocation{
 		Model: "model-a",
@@ -131,7 +132,7 @@ func TestOpenAIBackendMapsHTTPProviderErrors(t *testing.T) {
 	backend := newTestOpenAIBackend(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Retry-After", "2")
 		w.WriteHeader(http.StatusTooManyRequests)
-		fmt.Fprint(w, \`{"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limit_exceeded"}}\`)
+		fmt.Fprint(w, `{"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limit_exceeded"}}`)
 	}))
 	_, err := backend.Models(context.Background())
 	var providerErr ProviderError
@@ -148,9 +149,9 @@ func TestOpenAIBackendStreamEventsAndCompletion(t *testing.T) {
 		if r.Header.Get("Accept") != "text/event-stream" {
 			t.Errorf("Accept = %q", r.Header.Get("Accept"))
 		}
-		fmt.Fprint(w, "data: {\\"id\\":\\"stream-1\\",\\"model\\":\\"model-a\\",\\"choices\\":[{\\"delta\\":{\\"content\\":\\"hi\\",\\"tool_calls\\":[{\\"index\\":0,\\"id\\":\\"call-1\\",\\"function\\":{\\"name\\":\\"lookup\\",\\"arguments\\":\\"{}\\"}}]},\\"finish_reason\\":\\"tool_calls\\"}]}\\n\\n")
-		fmt.Fprint(w, "data: {\\"choices\\":[],\\"usage\\":{\\"prompt_tokens\\":3,\\"completion_tokens\\":2,\\"total_tokens\\":5}}\\n\\n")
-		fmt.Fprint(w, "data: [DONE]\\n\\n")
+		fmt.Fprint(w, "data: {\"id\":\"stream-1\",\"model\":\"model-a\",\"choices\":[{\"delta\":{\"content\":\"hi\",\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	stream, err := backend.Stream(context.Background(), Invocation{Model: "model-a"})
 	if err != nil {
@@ -190,7 +191,7 @@ func TestOpenAIBackendStreamEventsAndCompletion(t *testing.T) {
 
 func TestOpenAIBackendStreamFailureIsTerminalEvent(t *testing.T) {
 	backend := newTestOpenAIBackend(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, "data: {\\"error\\":{\\"message\\":\\"provider failed\\",\\"type\\":\\"server_error\\"}}\\n\\n")
+		fmt.Fprint(w, "data: {\"error\":{\"message\":\"provider failed\",\"type\":\"server_error\"}}\n\n")
 	}))
 	stream, err := backend.Stream(context.Background(), Invocation{Model: "model-a"})
 	if err != nil {
@@ -212,7 +213,7 @@ func TestOpenAIBackendStreamFailureIsTerminalEvent(t *testing.T) {
 
 func TestOpenAIBackendStreamWithoutDoneFails(t *testing.T) {
 	backend := newTestOpenAIBackend(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, "data: {\\"choices\\":[{\\"delta\\":{\\"content\\":\\"partial\\"}}]}\\n\\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
 	}))
 	stream, err := backend.Stream(context.Background(), Invocation{Model: "model-a"})
 	if err != nil {
