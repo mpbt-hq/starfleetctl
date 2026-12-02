@@ -59,10 +59,15 @@ type Invocation struct {
 	Metadata   map[string]string
 }
 
-// BackendMessage is one role-bearing conversation item.
+// BackendMessage is one role-bearing conversation item. ToolCallID associates
+// a tool-role response with the assistant call that requested it; ToolCalls
+// preserves assistant tool calls in conversation history.
 type BackendMessage struct {
-	Role  string
-	Parts []InputPart
+	Role       string
+	Name       string
+	ToolCallID string
+	ToolCalls  []ToolCall
+	Parts      []InputPart
 }
 
 // InputPart is a transport-neutral input modality.
