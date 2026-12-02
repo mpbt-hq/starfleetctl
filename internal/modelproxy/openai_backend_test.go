@@ -281,3 +281,123 @@ func TestOpenAIBackendHonorsRequestCancellation(t *testing.T) {
 		t.Fatal("Invoke did not return after context cancellation")
 	}
 }
+
+func TestOpenCodeZenBackendAppliesIdentityAndToolGate(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("User-Agent"); got != "opencode/1.2.3 ai-sdk/5.0" {
+			t.Errorf("User-Agent = %q", got)
+		}
+		if r.Header.Get("x-opencode-session") != "session-1" || r.Header.Get("x-opencode-session-id") != "session-1" {
+			t.Errorf("session headers = %q / %q", r.Header.Get("x-opencode-session"), r.Header.Get("x-opencode-session-id"))
+		}
+		if r.Header.Get("x-opencode-client") != "ide" || r.Header.Get("x-opencode-project") != "project-1" || r.Header.Get("x-opencode-request") != "request-1" {
+			t.Errorf("OpenCode identity headers = %#v", r.Header)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer test-key" {
+			t.Errorf("Authorization = %q", got)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		tools, ok := body["tools"].([]any)
+		if !ok || len(tools) < 4 || body["tool_choice"] != "auto" {
+			t.Errorf("Zen tool gate body = %#v", body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"resp-zen","model":"model-a","choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}`)
+	}))
+	defer server.Close()
+	backend, err := NewOpenCodeZenBackend(OpenAIBackendConfig{BaseURL: server.URL + "/v1", APIKey: "test-key", UserAgent: "fallback-agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var _ Backend = backend
+	_, err = backend.Invoke(context.Background(), Invocation{
+		Model: "model-a",
+		Messages: []BackendMessage{{Role: "user", Parts: []InputPart{{Kind: PartText, Text: "hello"}}}},
+		Metadata: map[string]string{
+			InvocationMetadataOpenCodeUserAgent: "opencode/1.2.3 ai-sdk/5.0",
+			InvocationMetadataOpenCodeSessionID: "session-1",
+			InvocationMetadataOpenCodeClient: "ide",
+			InvocationMetadataOpenCodeProject: "project-1",
+			InvocationMetadataOpenCodeRequest: "request-1",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenCodeZenBackendDoesNotInventSessionOrRequestID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("User-Agent"); got != "configured-agent" {
+			t.Errorf("User-Agent = %q", got)
+		}
+		for _, name := range []string{"x-opencode-session", "x-opencode-session-id", "x-opencode-request"} {
+			if got := r.Header.Get(name); got != "" {
+				t.Errorf("%s = %q, want empty", name, got)
+			}
+		}
+		if r.Header.Get("x-opencode-client") != "cli" || r.Header.Get("x-opencode-project") != "global" {
+			t.Errorf("default OpenCode headers = %#v", r.Header)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		if tools, ok := body["tools"].([]any); !ok || len(tools) < 4 || body["tool_choice"] != "auto" {
+			t.Errorf("Zen tool gate body = %#v", body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"resp-zen","model":"model-a","choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}`)
+	}))
+	defer server.Close()
+	backend, err := NewOpenCodeZenBackend(OpenAIBackendConfig{BaseURL: server.URL + "/v1", UserAgent: "configured-agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.Invoke(context.Background(), Invocation{Model: "model-a"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenCodeZenBackendAppliesGateToStreaming(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-opencode-session") != "session-stream" || r.Header.Get("x-opencode-session-id") != "session-stream" {
+			t.Errorf("stream session headers = %#v", r.Header)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		if tools, ok := body["tools"].([]any); !ok || len(tools) < 4 || body["tool_choice"] != "auto" {
+			t.Errorf("stream Zen tool gate body = %#v", body)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+	backend, err := NewOpenCodeZenBackend(OpenAIBackendConfig{BaseURL: server.URL + "/v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := backend.Stream(context.Background(), Invocation{
+		Model: "model-a",
+		Metadata: map[string]string{InvocationMetadataOpenCodeSession: "session-stream"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	event, err := stream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := event.(StreamCompleted); !ok {
+		t.Fatalf("stream event = %#v, want completion", event)
+	}
+}

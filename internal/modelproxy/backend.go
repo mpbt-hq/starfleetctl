@@ -48,6 +48,18 @@ type BackendModel struct {
 	Metadata     map[string]string
 }
 
+// Invocation metadata keys used by adapters for client identity propagation.
+// They describe semantic client context, not HTTP header names.
+const (
+	InvocationMetadataOpenCodeUserAgent  = "opencode.user_agent"
+	InvocationMetadataOpenCodeSession    = "opencode.session"
+	InvocationMetadataOpenCodeSessionID  = "opencode.session_id"
+	InvocationMetadataOpenCodeClient     = "opencode.client"
+	InvocationMetadataOpenCodeProject    = "opencode.project"
+	InvocationMetadataOpenCodeRequest    = "opencode.request"
+	InvocationMetadataClientSessionID    = "client.session_id"
+)
+
 // Invocation is the normalized input to a model backend. ReplaySafe must be
 // explicitly set before middleware may transparently replay the invocation.
 type Invocation struct {
