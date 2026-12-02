@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -1077,6 +1078,14 @@ func transientStatus(code int) bool {
 func retryableError(err error) bool {
 	if err == nil {
 		return false
+	}
+	var providerErr ProviderError
+	if errors.As(err, &providerErr) && providerErr.Retryable {
+		return true
+	}
+	var providerErrPtr *ProviderError
+	if errors.As(err, &providerErrPtr) && providerErrPtr != nil && providerErrPtr.Retryable {
+		return true
 	}
 	s := strings.ToLower(err.Error())
 	for _, frag := range []string{
