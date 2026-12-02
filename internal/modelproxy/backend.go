@@ -174,14 +174,33 @@ type ToolChoice struct {
 	Name string
 }
 
-// BackendResponse is a complete normalized model response.
+// BackendChoice is one independently indexed completion choice.
+type BackendChoice struct {
+	Index             int
+	Parts             []ResponsePart
+	FinishReason      string
+	Refusal           string
+	Logprobs          any
+	Extensions        ExtensionBag
+	MessageExtensions ExtensionBag
+}
+
+// BackendResponse is a complete normalized model response. Parts and
+// FinishReason remain aliases for the first choice for simple single-choice
+// callers; Choices preserves every provider-returned choice.
 type BackendResponse struct {
-	ID           string
-	Model        string
-	Parts        []ResponsePart
-	Usage        TokenUsage
-	FinishReason string
-	Metadata     map[string]string
+	ID                string
+	Model             string
+	Created           int64
+	Object            string
+	SystemFingerprint string
+	ServiceTier       string
+	Choices           []BackendChoice
+	Parts             []ResponsePart
+	Usage             TokenUsage
+	FinishReason      string
+	Metadata          map[string]string
+	Extensions        ExtensionBag
 }
 
 // TokenUsage records normalized token accounting.
@@ -254,36 +273,60 @@ type StreamEvent interface {
 	IsStreamEvent()
 }
 
-// StreamStarted carries response identity before output deltas, when known.
+// StreamFrameMetadata preserves the SSE framing fields associated with an
+// event. Retry is the provider's raw retry field in milliseconds.
+type StreamFrameMetadata struct {
+	Event string
+	ID    string
+	Retry string
+}
+
+// StreamStarted carries response identity and response-level metadata before
+// output deltas, when known.
 type StreamStarted struct {
-	ID       string
-	Model    string
-	Metadata map[string]string
+	ID                string
+	Model             string
+	Created           int64
+	Object            string
+	SystemFingerprint string
+	ServiceTier       string
+	Metadata          map[string]string
+	Extensions        ExtensionBag
+	Frame             StreamFrameMetadata
 }
 
 func (StreamStarted) IsStreamEvent() {}
 
-// StreamContentDelta carries incremental content of any supported modality.
+// StreamContentDelta carries incremental content. Index is the completion
+// choice index, not the content-part index.
 type StreamContentDelta struct {
-	Index int
-	Part  ResponsePart
+	Index      int
+	Part       ResponsePart
+	Extensions ExtensionBag
+	Frame      StreamFrameMetadata
 }
 
 func (StreamContentDelta) IsStreamEvent() {}
 
-// StreamToolCallDelta carries an incremental tool-call update.
+// StreamToolCallDelta carries an incremental tool-call update. Index is the
+// tool-call index within ChoiceIndex.
 type StreamToolCallDelta struct {
 	Index           int
+	ChoiceIndex     int
 	ID              string
 	Name            string
 	ArgumentsDelta  string
+	Extensions      ExtensionBag
+	Frame           StreamFrameMetadata
 }
 
 func (StreamToolCallDelta) IsStreamEvent() {}
 
 // StreamUsageUpdate carries updated cumulative usage information.
 type StreamUsageUpdate struct {
-	Usage TokenUsage
+	Usage      TokenUsage
+	Extensions ExtensionBag
+	Frame      StreamFrameMetadata
 }
 
 func (StreamUsageUpdate) IsStreamEvent() {}
@@ -292,6 +335,7 @@ func (StreamUsageUpdate) IsStreamEvent() {}
 // the stream and must not be interpreted as permission to retry automatically.
 type StreamNotice struct {
 	Error ProviderError
+	Frame StreamFrameMetadata
 }
 
 func (StreamNotice) IsStreamEvent() {}
@@ -299,14 +343,25 @@ func (StreamNotice) IsStreamEvent() {}
 // StreamFailed is the terminal provider-declared failure event.
 type StreamFailed struct {
 	Error ProviderError
+	Frame StreamFrameMetadata
 }
 
 func (StreamFailed) IsStreamEvent() {}
+
+// StreamChoiceCompletion records the terminal finish reason for one choice.
+type StreamChoiceCompletion struct {
+	Index        int
+	FinishReason string
+	Extensions   ExtensionBag
+}
 
 // StreamCompleted is the terminal successful completion event.
 type StreamCompleted struct {
 	FinishReason string
 	Usage        TokenUsage
+	Choices      []StreamChoiceCompletion
+	Extensions   ExtensionBag
+	Frame        StreamFrameMetadata
 }
 
 func (StreamCompleted) IsStreamEvent() {}
