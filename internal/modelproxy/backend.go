@@ -60,6 +60,14 @@ const (
 	InvocationMetadataClientSessionID    = "client.session_id"
 )
 
+// ExtensionBag preserves protocol-specific fields without adding them to the
+// transport-independent core contract. Values must be JSON-serializable when
+// consumed by the OpenAI-compatible adapter; namespaces identify the protocol
+// or provider that owns each field.
+type ExtensionBag map[string]map[string]any
+
+const ExtensionNamespaceOpenAICompatible = "openai_compatible"
+
 // Invocation is the normalized input to a model backend. ReplaySafe must be
 // explicitly set before middleware may transparently replay the invocation.
 type Invocation struct {
@@ -69,6 +77,7 @@ type Invocation struct {
 	Options    GenerationOptions
 	ReplaySafe bool
 	Metadata   map[string]string
+	Extensions ExtensionBag
 }
 
 // BackendMessage is one role-bearing conversation item. ToolCallID associates
@@ -80,6 +89,7 @@ type BackendMessage struct {
 	ToolCallID string
 	ToolCalls  []ToolCall
 	Parts      []InputPart
+	Extensions ExtensionBag
 }
 
 // InputPart is a transport-neutral input modality.
@@ -88,17 +98,19 @@ type InputPart struct {
 	Text     string
 	URI      string
 	MIMEType string
-	Data     []byte
+	Data       []byte
+	Extensions ExtensionBag
 }
 
 // ResponsePart is a transport-neutral output modality.
 type ResponsePart struct {
 	Kind     PartKind
 	Text     string
-	ToolCall *ToolCall
-	URI      string
-	MIMEType string
-	Data     []byte
+	ToolCall   *ToolCall
+	URI        string
+	MIMEType   string
+	Data       []byte
+	Extensions ExtensionBag
 }
 
 // PartKind identifies the semantic content of an input or output part.
@@ -119,22 +131,47 @@ type ToolDefinition struct {
 	Name        string
 	Description string
 	Parameters  map[string]any
+	Extensions  ExtensionBag
 }
 
 // ToolCall is a normalized tool invocation returned by a backend.
 type ToolCall struct {
-	ID        string
-	Name      string
-	Arguments string
+	ID         string
+	Name       string
+	Arguments  string
+	Extensions ExtensionBag
 }
 
 // GenerationOptions contains provider-neutral generation controls.
 type GenerationOptions struct {
-	MaxOutputTokens int
-	Temperature     *float64
-	TopP            *float64
-	Stop            []string
-	Seed            *int64
+	MaxOutputTokens     int
+	MaxCompletionTokens int
+	Temperature         *float64
+	TopP                *float64
+	Stop                []string
+	Seed                *int64
+	N                   *int
+	FrequencyPenalty    *float64
+	PresencePenalty     *float64
+	LogitBias           map[string]int
+	User                string
+	ResponseFormat      map[string]any
+	Logprobs            *bool
+	TopLogprobs         *int
+	StreamOptions       map[string]any
+	ReasoningEffort     string
+	ToolChoice          *ToolChoice
+	ParallelToolCalls   *bool
+	ServiceTier         string
+	Store               *bool
+	Metadata            map[string]any
+}
+
+// ToolChoice is the normalized Chat Completions tool-selection policy. Mode
+// must be auto, none, required, or function; Name is required only for function.
+type ToolChoice struct {
+	Mode string
+	Name string
 }
 
 // BackendResponse is a complete normalized model response.
