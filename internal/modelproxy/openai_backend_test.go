@@ -213,7 +213,7 @@ func TestOpenAIBackendStreamFailureIsTerminalEvent(t *testing.T) {
 
 func TestOpenAIBackendStreamNormalizesProviderError(t *testing.T) {
 	backend := newTestOpenAIBackend(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, "data: {\\"error\\":{\\"message\\":\\"rate limited\\",\\"type\\":\\"rate_limit_error\\",\\"code\\":\\"rate_limit_exceeded\\"}}\\n\\n")
+		fmt.Fprint(w, "data: {\"error\":{\"message\":\"rate limited\",\"type\":\"rate_limit_error\",\"code\":\"rate_limit_exceeded\"}}\n\n")
 	}))
 	stream, err := backend.Stream(context.Background(), Invocation{Model: "model-a"})
 	if err != nil {
