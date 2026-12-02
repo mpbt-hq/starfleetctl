@@ -152,6 +152,12 @@ func waitRetry(ctx context.Context, delay time.Duration) error {
 	}
 }
 
+const (
+	streamRetryStateOpen uint32 = iota
+	streamRetryStateRetrying
+	streamRetryStateCommitted
+)
+
 type retryingEventStream struct {
 	ctx        context.Context
 	backend    Backend
@@ -165,13 +171,25 @@ type retryingEventStream struct {
 	pending    []StreamEvent
 	pendingErr error
 	errSent    bool
-	committed  atomic.Bool
+	commitState atomic.Uint32
 	terminal   bool
 	closed     bool
 }
 
 func (s *retryingEventStream) Commit() {
-	s.committed.Store(true)
+	s.commitState.Store(streamRetryStateCommitted)
+}
+
+func (s *retryingEventStream) committed() bool {
+	return s.commitState.Load() == streamRetryStateCommitted
+}
+
+func (s *retryingEventStream) beginRetry() bool {
+	return s.commitState.CompareAndSwap(streamRetryStateOpen, streamRetryStateRetrying)
+}
+
+func (s *retryingEventStream) endRetry() {
+	s.commitState.CompareAndSwap(streamRetryStateRetrying, streamRetryStateOpen)
 }
 
 func (s *retryingEventStream) Close() error {
@@ -210,7 +228,7 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 			s.pendingErr = err
 			continue
 		}
-		if s.committed.Load() && len(s.preContent) > 0 {
+		if s.committed() && len(s.preContent) > 0 {
 			s.pending = append(s.pending, s.preContent...)
 			s.preContent = nil
 			s.pending = append(s.pending, event)
@@ -223,12 +241,12 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 
 		switch typed := event.(type) {
 		case StreamStarted, StreamNotice, StreamUsageUpdate:
-			if s.committed.Load() {
+			if s.committed() {
 				s.queuePreContent(event, false)
 				continue
 			}
 			if len(s.preContent) >= s.maxBufferedEvents {
-				s.committed.Store(true)
+				s.commitState.Store(streamRetryStateCommitted)
 				s.pending = append(s.pending, s.preContent...)
 				s.preContent = nil
 				s.pending = append(s.pending, event)
@@ -236,28 +254,31 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 				s.preContent = append(s.preContent, event)
 			}
 		case StreamContentDelta, StreamToolCallDelta:
-			if s.committed.Load() {
+			if s.committed() {
 				if len(s.preContent) > 0 {
 					s.queuePreContent(event, false)
 					continue
 				}
 				return event, nil
 			}
-			s.committed.Store(true)
+			s.commitState.Store(streamRetryStateCommitted)
 			s.queuePreContent(event, false)
 		case StreamFailed:
-			if !s.committed.Load() && s.invocation.ReplaySafe && typed.Error.Retryable && s.attempts < s.maxAttempts {
+			if s.invocation.ReplaySafe && typed.Error.Retryable && s.attempts < s.maxAttempts && s.beginRetry() {
 				retryErr, providerErr := s.retry(typed.Error)
+				s.endRetry()
 				if retryErr == nil {
 					continue
 				}
 				s.terminal = true
-				s.preContent = nil
 				if providerErr != nil {
-					s.pending = append(s.pending, StreamFailed{Error: *providerErr})
+					s.queuePreContent(StreamFailed{Error: *providerErr}, true)
 					continue
 				}
-				return nil, retryErr
+				s.pending = append(s.pending, s.preContent...)
+				s.preContent = nil
+				s.pendingErr = retryErr
+				continue
 			}
 			s.terminal = true
 			s.queuePreContent(event, true)
@@ -265,14 +286,14 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 			s.terminal = true
 			s.queuePreContent(event, true)
 		default:
-			if s.committed.Load() {
+			if s.committed() {
 				if len(s.preContent) > 0 {
 					s.queuePreContent(event, false)
 					continue
 				}
 				return event, nil
 			}
-			s.committed.Store(true)
+			s.commitState.Store(streamRetryStateCommitted)
 			s.queuePreContent(event, false)
 		}
 	}
@@ -296,8 +317,14 @@ func (s *retryingEventStream) retry(failure ProviderError) (error, *ProviderErro
 	}
 	lastProviderErr := failure
 	for s.attempts < s.maxAttempts {
+		if s.commitState.Load() != streamRetryStateRetrying {
+			return nil, &lastProviderErr
+		}
 		if err := waitRetry(s.ctx, retryDelay(s.policy, s.attempts, lastProviderErr)); err != nil {
 			return err, nil
+		}
+		if s.commitState.Load() != streamRetryStateRetrying {
+			return nil, &lastProviderErr
 		}
 		s.attempts++
 		stream, err := s.backend.Stream(s.ctx, s.invocation)
