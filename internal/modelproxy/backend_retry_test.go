@@ -86,8 +86,9 @@ func TestRetryMiddlewareRetriesModelsAndReplaySafeInvocations(t *testing.T) {
 	if _, err := wrapped.Invoke(context.Background(), Invocation{}); err == nil || invokeCalls != 1 {
 		t.Fatalf("non-replay-safe Invoke calls=%d err=%v, want one attempt and error", invokeCalls, err)
 	}
+	invokeCalls = 0
 	response, err := wrapped.Invoke(context.Background(), Invocation{ReplaySafe: true})
-	if err != nil || response.ID != "response-1" || invokeCalls != 3 {
+	if err != nil || response.ID != "response-1" || invokeCalls != 2 {
 		t.Fatalf("replay-safe Invoke = %+v, %v; calls=%d", response, err, invokeCalls)
 	}
 }
