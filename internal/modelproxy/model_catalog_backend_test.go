@@ -18,7 +18,7 @@ func TestFetchModelInfoUsesBackendCatalog(t *testing.T) {
 		if got := r.Header.Get("Authorization"); got != "Bearer secret" {
 			t.Errorf("Authorization = %q", got)
 		}
-		fmt.Fprint(w, \`{"data":[{"id":"model-a","object":"model","created":123,"owned_by":"vendor","display_name":"Model A","context_window":8192,"output":2048,"caps":["toolcall"]},{"id":""}]}\`)
+		fmt.Fprint(w, `{"data":[{"id":"model-a","object":"model","created":123,"owned_by":"vendor","display_name":"Model A","context_window":8192,"output":2048,"caps":["toolcall"]},{"id":""}]}`)
 	}))
 	defer server.Close()
 
@@ -43,7 +43,7 @@ func TestFetchModelInfoUsesBackendCatalog(t *testing.T) {
 
 func TestFetchModelInfoKeepsProviderFilterOutsideBackend(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, \`{"data":[{"id":"model-a"},{"id":"model-b"}]}\`)
+		fmt.Fprint(w, `{"data":[{"id":"model-a"},{"id":"model-b"}]}`)
 	}))
 	defer server.Close()
 
