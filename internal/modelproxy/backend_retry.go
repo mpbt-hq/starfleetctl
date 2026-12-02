@@ -15,6 +15,7 @@ type RetryPolicy struct {
 	MaxAttempts int
 	BaseDelay   time.Duration
 	MaxDelay    time.Duration
+	MaxBufferedEvents int
 }
 
 // RetryMiddleware retries normalized transient provider failures. Invocation
@@ -29,6 +30,9 @@ func RetryMiddleware(policy RetryPolicy) BackendMiddleware {
 	}
 	if policy.MaxDelay <= 0 {
 		policy.MaxDelay = 30 * time.Second
+	}
+	if policy.MaxBufferedEvents <= 0 {
+		policy.MaxBufferedEvents = 64
 	}
 	return func(next Backend) Backend {
 		return &retryBackend{next: next, policy: policy}
@@ -90,6 +94,7 @@ func (b *retryBackend) Stream(ctx context.Context, inv Invocation) (EventStream,
 	return &retryingEventStream{
 		ctx: ctx, backend: b.next, invocation: inv, policy: b.policy,
 		maxAttempts: maxAttempts, attempts: attempts, current: stream,
+		maxBufferedEvents: b.policy.MaxBufferedEvents,
 	}, nil
 }
 
@@ -153,6 +158,7 @@ type retryingEventStream struct {
 	policy     RetryPolicy
 	maxAttempts int
 	attempts   int
+	maxBufferedEvents int
 	current    EventStream
 	preContent []StreamEvent
 	pending    []StreamEvent
@@ -205,7 +211,14 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 			if s.committed {
 				return event, nil
 			}
-			s.preContent = append(s.preContent, event)
+			if len(s.preContent) >= s.maxBufferedEvents {
+				s.committed = true
+				s.pending = append(s.pending, s.preContent...)
+				s.preContent = nil
+				s.pending = append(s.pending, event)
+			} else {
+				s.preContent = append(s.preContent, event)
+			}
 		case StreamContentDelta, StreamToolCallDelta:
 			if s.committed {
 				return event, nil
