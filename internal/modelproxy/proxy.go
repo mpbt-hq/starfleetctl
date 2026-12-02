@@ -161,23 +161,23 @@ type SessionAffinity struct {
 // Proxy is the local OpenAI-compatible model API server that fronts the
 // configured upstream providers.
 type Proxy struct {
-	root      string
-	cfg       *Config
-	logger    *log.Logger
-	logWriter *rotatingWriter
-	// One immutable provider catalog snapshot backs both model metadata and
+	root            string
+	cfg             *Config
+	logger          *log.Logger
+	logWriter       *rotatingWriter
+	// One cached provider catalog snapshot backs both model metadata and
 	// model-ID routing, avoiding independent cache timestamps and stale sets.
-	catalogMu sync.RWMutex
-	catalogs  map[string]providerModelCatalog
-	tracker   *shipTracker
-	mux      *http.ServeMux
-	backends *BackendRegistry
+	catalogMu       sync.RWMutex
+	catalogs        map[string]providerModelCatalog
+	tracker         *shipTracker
+	mux             *http.ServeMux
+	backends        *BackendRegistry
 
 	// Saturation gate per provider: when a provider returns 429/saturation,
 	// subsequent requests wait behind a single cooldown timer that respects
 	// Retry-After headers, instead of each request retrying individually.
-	satMu sync.Mutex
-	sat   map[string]*saturationState
+	satMu           sync.Mutex
+	sat             map[string]*saturationState
 
 	// Strategy routing
 	strategyMu      sync.RWMutex

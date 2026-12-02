@@ -161,3 +161,36 @@ func TestOpenAIInvocationMetadataUsesZenSessionHeaderPriority(t *testing.T) {
 		t.Fatalf("session metadata = %+v", metadata)
 	}
 }
+
+func TestProxyModelInfoAndModelSetShareOneCatalogSnapshot(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("upstream path = %q", r.URL.Path)
+		}
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"object":"list","data":[{"id":"model-a","object":"model"}]}`)
+	}))
+	defer upstream.Close()
+	provider := Provider{ID: "test", BaseURL: upstream.URL + "/v1"}
+	backend, err := newProviderBackend(&provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Proxy{
+		logger:   log.New(io.Discard, "", 0),
+		catalogs: make(map[string]providerModelCatalog),
+		backends: testBackendRegistry(map[string]Backend{"test": backend}),
+	}
+	infos := p.providerModelInfo(provider)
+	if len(infos) != 1 || infos[0].ID != "model-a" {
+		t.Fatalf("provider model info = %#v", infos)
+	}
+	if !p.providerModelSet(provider)["model-a"] {
+		t.Fatal("model ID set does not contain model-a")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("upstream catalog requests = %d, want one shared snapshot", got)
+	}
+}
