@@ -1322,8 +1322,12 @@ func (p *Proxy) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	ship := shipFromRequest(r.Header.Get("Authorization"))
 	streaming := isStreamingRequest(body)
-	if !streaming && p.backends[prov.ID] != nil {
-		p.forwardChatUnary(w, r, prov, upstreamModel, body, ship, req.Model, effectiveLimit, sessionID)
+	if p.backends[prov.ID] != nil {
+		if streaming {
+			p.forwardChatStreamBackend(w, r, prov, upstreamModel, body, ship, req.Model, effectiveLimit, sessionID)
+		} else {
+			p.forwardChatUnary(w, r, prov, upstreamModel, body, ship, req.Model, effectiveLimit, sessionID)
+		}
 		return
 	}
 	p.forwardChat(w, r, prov, upstreamModel, body, streaming, ship, req.Model, effectiveLimit, sessionID)

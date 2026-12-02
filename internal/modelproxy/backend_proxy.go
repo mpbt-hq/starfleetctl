@@ -53,6 +53,23 @@ func providerRequestTimeout(prov *Provider) time.Duration {
 	return 30 * time.Second
 }
 
+func isProviderSaturationError(providerErr ProviderError) bool {
+	if providerErr.Kind == ProviderErrorRateLimited || providerHTTPStatus(providerErr) == http.StatusTooManyRequests {
+		return true
+	}
+	message := strings.ToLower(providerErr.Message)
+	for _, fragment := range []string{
+		"rate limit", "rate_limit", "too many requests", "resourceexhausted",
+		"resource exhausted", "saturated", "saturation", "quota exceeded",
+		"request limit", "overloaded",
+	} {
+		if strings.Contains(message, fragment) {
+			return true
+		}
+	}
+	return false
+}
+
 func openAIInvocationMetadata(r *http.Request, sessionID string) map[string]string {
 	metadata := make(map[string]string)
 	if userAgent := headerFrom(r, "User-Agent"); userAgent != "" {
@@ -142,7 +159,7 @@ func (p *Proxy) forwardChatUnary(w http.ResponseWriter, r *http.Request, prov *P
 				}
 			}
 			status := providerHTTPStatus(providerErr)
-			isSaturation := providerErr.Kind == ProviderErrorRateLimited || retryableErrorText(providerErr.Message)
+			isSaturation := isProviderSaturationError(providerErr)
 			isServerError := status >= 500 && status < 600
 			isUpstreamFault := upstreamFaultText(providerErr.Message)
 			isNotFound := status == http.StatusNotFound
