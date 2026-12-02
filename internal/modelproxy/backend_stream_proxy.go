@@ -15,6 +15,7 @@ import (
 	"time"
 )
 
+// backendStreamResult tracks frontend commitment, buffered metadata, and the final stream outcome.
 type backendStreamResult struct {
 	usage           *Usage
 	failed          bool
@@ -698,65 +699,3 @@ func marshalBackendStreamChunk(started *StreamStarted, choices []any, usage *Tok
 	root := map[string]any{"object": "chat.completion.chunk", "choices": choices}
 	if started != nil {
 		if started.ID != "" {
-			root["id"] = started.ID
-		}
-		if started.Model != "" {
-			root["model"] = started.Model
-		}
-		if started.Created != 0 {
-			root["created"] = started.Created
-		}
-		if started.Object != "" {
-			root["object"] = started.Object
-		}
-		if started.SystemFingerprint != "" {
-			root["system_fingerprint"] = started.SystemFingerprint
-		}
-		if started.ServiceTier != "" {
-			root["service_tier"] = started.ServiceTier
-		}
-		mergeOpenAIExtensionMap(root, started.Extensions)
-	}
-	if usage != nil {
-		wireUsage := map[string]any{
-			"prompt_tokens": usage.InputTokens,
-			"completion_tokens": usage.OutputTokens,
-			"total_tokens": usage.TotalTokens,
-		}
-		mergeOpenAIExtensionMap(wireUsage, usage.Extensions)
-		root["usage"] = wireUsage
-	}
-	mergeOpenAIExtensionMap(root, extensions)
-	return json.Marshal(root)
-}
-
-func writeBackendSSEFrame(w http.ResponseWriter, frame StreamFrameMetadata, payload string) error {
-	var builder strings.Builder
-	if frame.Event != "" {
-		builder.WriteString("event: ")
-		builder.WriteString(sanitizeSSEField(frame.Event))
-		builder.WriteByte('\n')
-	}
-	if frame.ID != "" {
-		builder.WriteString("id: ")
-		builder.WriteString(sanitizeSSEField(frame.ID))
-		builder.WriteByte('\n')
-	}
-	if frame.Retry != "" {
-		builder.WriteString("retry: ")
-		builder.WriteString(sanitizeSSEField(frame.Retry))
-		builder.WriteByte('\n')
-	}
-	for _, line := range strings.Split(payload, "\n") {
-		builder.WriteString("data: ")
-		builder.WriteString(line)
-		builder.WriteByte('\n')
-	}
-	builder.WriteByte('\n')
-	_, err := io.WriteString(w, builder.String())
-	return err
-}
-
-func sanitizeSSEField(value string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(value, "\r", ""), "\n", "")
-}
