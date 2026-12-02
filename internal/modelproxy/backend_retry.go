@@ -5,7 +5,9 @@ package modelproxy
 
 import (
 	"context"
+	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -95,7 +97,7 @@ func (b *retryBackend) Stream(ctx context.Context, inv Invocation) (EventStream,
 	return &retryingEventStream{
 		ctx: ctx, backend: b.next, invocation: inv, policy: b.policy,
 		maxAttempts: maxAttempts, attempts: attempts, current: stream,
-		maxBufferedEvents: b.policy.MaxBufferedEvents,
+		maxBufferedEvents: b.policy.MaxBufferedEvents, commitCh: make(chan struct{}),
 	}, nil
 }
 
@@ -135,6 +137,30 @@ func retryDelay(policy RetryPolicy, attempt int, providerErr ProviderError) time
 	return delay
 }
 
+func waitRetryForStream(ctx context.Context, delay time.Duration, commitCh <-chan struct{}) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if delay <= 0 {
+		select {
+		case <-commitCh:
+			return errStreamCommitted
+		default:
+			return nil
+		}
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-commitCh:
+		return errStreamCommitted
+	case <-timer.C:
+		return nil
+	}
+}
+
 func waitRetry(ctx context.Context, delay time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -158,6 +184,8 @@ const (
 	streamRetryStateCommitted
 )
 
+var errStreamCommitted = errors.New("modelproxy: downstream stream committed")
+
 type retryingEventStream struct {
 	ctx        context.Context
 	backend    Backend
@@ -172,12 +200,15 @@ type retryingEventStream struct {
 	pendingErr error
 	errSent    bool
 	commitState atomic.Uint32
+	commitCh    chan struct{}
+	commitOnce  sync.Once
 	terminal   bool
 	closed     bool
 }
 
 func (s *retryingEventStream) Commit() {
 	s.commitState.Store(streamRetryStateCommitted)
+	s.commitOnce.Do(func() { close(s.commitCh) })
 }
 
 func (s *retryingEventStream) committed() bool {
@@ -320,7 +351,10 @@ func (s *retryingEventStream) retry(failure ProviderError) (error, *ProviderErro
 		if s.commitState.Load() != streamRetryStateRetrying {
 			return nil, &lastProviderErr
 		}
-		if err := waitRetry(s.ctx, retryDelay(s.policy, s.attempts, lastProviderErr)); err != nil {
+		if err := waitRetryForStream(s.ctx, retryDelay(s.policy, s.attempts, lastProviderErr), s.commitCh); err != nil {
+			if errors.Is(err, errStreamCommitted) {
+				return nil, &lastProviderErr
+			}
 			return err, nil
 		}
 		if s.commitState.Load() != streamRetryStateRetrying {
