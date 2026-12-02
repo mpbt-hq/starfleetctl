@@ -718,36 +718,34 @@ func fetchModels(prov Provider) ([]string, error) {
 	return ids, nil
 }
 
-// fetchModelInfo queries an upstream OpenAI-compatible /models endpoint and
-// returns the raw model entries (id, object, created, owned_by).
+// fetchModelInfo queries the provider backend and converts its normalized
+// catalog into the legacy ModelInfo shape consumed by the proxy and config
+// generator. The provider filter remains outside the backend: it is proxy
+// policy, not part of the provider protocol.
 func fetchModelInfo(prov Provider) ([]ModelInfo, error) {
-	client := &http.Client{Timeout: 15 * time.Second}
-	req, err := http.NewRequest(http.MethodGet, prov.BaseURL+"/models", nil)
+	backend, err := NewOpenAIBackend(OpenAIBackendConfig{
+		BaseURL: prov.BaseURL,
+		APIKey:  prov.APIKey,
+		Client:  &http.Client{Timeout: 15 * time.Second},
+	})
 	if err != nil {
 		return nil, err
 	}
-	if prov.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+prov.APIKey)
-	}
-	resp, err := client.Do(req)
+	catalog, err := backend.Models(context.Background())
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("models: upstream HTTP %d", resp.StatusCode)
-	}
-	var out struct {
-		Data []ModelInfo `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("models: decode: %w", err)
-	}
-	var infos []ModelInfo
-	for _, m := range out.Data {
-		if m.ID != "" {
-			infos = append(infos, m)
+	infos := make([]ModelInfo, 0, len(catalog.Models))
+	for _, model := range catalog.Models {
+		info := ModelInfo{
+			ID: model.ID, Object: model.Metadata["object"], OwnedBy: model.Metadata["owned_by"],
+			Label: model.DisplayName, Context: model.ContextLimit, Output: model.OutputLimit,
+			Caps: append([]string(nil), model.Capabilities...),
 		}
+		if created := model.Metadata["created"]; created != "" {
+			info.Created, _ = strconv.ParseInt(created, 10, 64)
+		}
+		infos = append(infos, info)
 	}
 	// Apply the provider's model filter (model_filter in model-proxy.yaml):
 	// "" / "all" pass everything through; "free-only" keeps only free-tier
