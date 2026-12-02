@@ -539,7 +539,7 @@ func (s *openAIEventStream) Recv() (StreamEvent, error) {
 func (s *openAIEventStream) nextFrame() (string, error) {
 	var data []string
 	for s.scanner.Scan() {
-		line := s.scanner.Text()
+		line := strings.TrimSuffix(s.scanner.Text(), "\r")
 		if line == "" {
 			if len(data) > 0 {
 				return strings.Join(data, "\n"), nil
