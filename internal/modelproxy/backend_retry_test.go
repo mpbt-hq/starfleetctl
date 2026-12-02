@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"testing"
 	"time"
 )
@@ -224,5 +225,97 @@ func TestRetryMiddlewareStopsWhenContextIsCancelled(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("Models calls = %d, want 1", calls)
+	}
+}
+
+
+type retryTestBlockingStream struct {
+	first   bool
+	events  chan StreamEvent
+	entered chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (s *retryTestBlockingStream) Recv() (StreamEvent, error) {
+	if !s.first {
+		s.first = true
+		return StreamStarted{ID: "pre-content"}, nil
+	}
+	select {
+	case <-s.entered:
+	default:
+		close(s.entered)
+	}
+	select {
+	case event := <-s.events:
+		return event, nil
+	case <-s.closed:
+		return nil, io.EOF
+	}
+}
+
+func (s *retryTestBlockingStream) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return nil
+}
+
+func TestRetryMiddlewareCommitPreventsPreContentRetry(t *testing.T) {
+	streamCalls := 0
+	source := &retryTestBlockingStream{
+		events: make(chan StreamEvent, 1), entered: make(chan struct{}), closed: make(chan struct{}),
+	}
+	backend := &retryTestBackend{
+		streamFn: func(context.Context, Invocation) (EventStream, error) {
+			streamCalls++
+			return source, nil
+		},
+	}
+	wrapped := WrapBackend(backend, RetryMiddleware(RetryPolicy{MaxAttempts: 3}))
+	stream, err := wrapped.Stream(context.Background(), Invocation{ReplaySafe: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	committer, ok := stream.(CommitAwareEventStream)
+	if !ok {
+		t.Fatalf("stream %T does not expose downstream commit signal", stream)
+	}
+
+	firstEvent := make(chan StreamEvent, 1)
+	firstErr := make(chan error, 1)
+	go func() {
+		event, recvErr := stream.Recv()
+		firstEvent <- event
+		firstErr <- recvErr
+	}()
+	select {
+	case <-source.entered:
+	case <-time.After(time.Second):
+		t.Fatal("stream did not reach blocked pre-content read")
+	}
+	committer.Commit()
+	source.events <- StreamFailed{Error: ProviderError{Kind: ProviderErrorUnavailable, Message: "after keepalive", Retryable: true}}
+
+	select {
+	case event := <-firstEvent:
+		if recvErr := <-firstErr; recvErr != nil {
+			t.Fatal(recvErr)
+		}
+		if _, ok := event.(StreamStarted); !ok {
+			t.Fatalf("first event = %#v, want buffered start", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Recv did not return after terminal provider failure")
+	}
+	event, err := stream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := event.(StreamFailed); !ok {
+		t.Fatalf("second event = %#v, want terminal failure", event)
+	}
+	if streamCalls != 1 {
+		t.Fatalf("stream calls = %d, want no retry after Commit", streamCalls)
 	}
 }

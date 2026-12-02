@@ -5,7 +5,10 @@ package modelproxy
 
 import (
 	"context"
+	"errors"
 	"io"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -94,7 +97,7 @@ func (b *retryBackend) Stream(ctx context.Context, inv Invocation) (EventStream,
 	return &retryingEventStream{
 		ctx: ctx, backend: b.next, invocation: inv, policy: b.policy,
 		maxAttempts: maxAttempts, attempts: attempts, current: stream,
-		maxBufferedEvents: b.policy.MaxBufferedEvents,
+		maxBufferedEvents: b.policy.MaxBufferedEvents, commitCh: make(chan struct{}),
 	}, nil
 }
 
@@ -134,6 +137,30 @@ func retryDelay(policy RetryPolicy, attempt int, providerErr ProviderError) time
 	return delay
 }
 
+func waitRetryForStream(ctx context.Context, delay time.Duration, commitCh <-chan struct{}) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if delay <= 0 {
+		select {
+		case <-commitCh:
+			return errStreamCommitted
+		default:
+			return nil
+		}
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-commitCh:
+		return errStreamCommitted
+	case <-timer.C:
+		return nil
+	}
+}
+
 func waitRetry(ctx context.Context, delay time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -151,6 +178,15 @@ func waitRetry(ctx context.Context, delay time.Duration) error {
 	}
 }
 
+const (
+	streamRetryStateOpen uint32 = iota
+	streamRetryStateRetrying
+	streamRetryStateAttemptStarted
+	streamRetryStateCommitted
+)
+
+var errStreamCommitted = errors.New("modelproxy: downstream stream committed")
+
 type retryingEventStream struct {
 	ctx        context.Context
 	backend    Backend
@@ -164,9 +200,24 @@ type retryingEventStream struct {
 	pending    []StreamEvent
 	pendingErr error
 	errSent    bool
-	committed  bool
+	commitState atomic.Uint32
+	commitCh    chan struct{}
+	commitOnce  sync.Once
 	terminal   bool
 	closed     bool
+}
+
+func (s *retryingEventStream) Commit() {
+	s.commitState.Store(streamRetryStateCommitted)
+	s.commitOnce.Do(func() { close(s.commitCh) })
+}
+
+func (s *retryingEventStream) committed() bool {
+	return s.commitState.Load() == streamRetryStateCommitted
+}
+
+func (s *retryingEventStream) beginRetry() bool {
+	return s.commitState.CompareAndSwap(streamRetryStateOpen, streamRetryStateRetrying)
 }
 
 func (s *retryingEventStream) Close() error {
@@ -205,14 +256,25 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 			s.pendingErr = err
 			continue
 		}
+		if s.committed() && len(s.preContent) > 0 {
+			s.pending = append(s.pending, s.preContent...)
+			s.preContent = nil
+			s.pending = append(s.pending, event)
+			switch event.(type) {
+			case StreamFailed, StreamCompleted:
+				s.terminal = true
+			}
+			continue
+		}
 
 		switch typed := event.(type) {
 		case StreamStarted, StreamNotice, StreamUsageUpdate:
-			if s.committed {
-				return event, nil
+			if s.committed() {
+				s.queuePreContent(event, false)
+				continue
 			}
 			if len(s.preContent) >= s.maxBufferedEvents {
-				s.committed = true
+				s.commitState.Store(streamRetryStateCommitted)
 				s.pending = append(s.pending, s.preContent...)
 				s.preContent = nil
 				s.pending = append(s.pending, event)
@@ -220,45 +282,56 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 				s.preContent = append(s.preContent, event)
 			}
 		case StreamContentDelta, StreamToolCallDelta:
-			if s.committed {
+			if s.committed() {
+				if len(s.preContent) > 0 {
+					s.queuePreContent(event, false)
+					continue
+				}
 				return event, nil
 			}
-			s.committed = true
-			s.pending = append(s.pending, s.preContent...)
-			s.preContent = nil
-			s.pending = append(s.pending, event)
+			s.commitState.Store(streamRetryStateCommitted)
+			s.queuePreContent(event, false)
 		case StreamFailed:
-			if !s.committed && s.invocation.ReplaySafe && typed.Error.Retryable && s.attempts < s.maxAttempts {
+			if s.invocation.ReplaySafe && typed.Error.Retryable && s.attempts < s.maxAttempts && s.beginRetry() {
 				retryErr, providerErr := s.retry(typed.Error)
 				if retryErr == nil {
 					continue
 				}
 				s.terminal = true
-				s.preContent = nil
 				if providerErr != nil {
-					s.pending = append(s.pending, StreamFailed{Error: *providerErr})
+					s.queuePreContent(StreamFailed{Error: *providerErr}, true)
 					continue
 				}
-				return nil, retryErr
+				s.pending = append(s.pending, s.preContent...)
+				s.preContent = nil
+				s.pendingErr = retryErr
+				continue
 			}
 			s.terminal = true
-			s.pending = append(s.pending, s.preContent...)
-			s.preContent = nil
-			s.pending = append(s.pending, event)
+			s.queuePreContent(event, true)
 		case StreamCompleted:
 			s.terminal = true
-			s.pending = append(s.pending, s.preContent...)
-			s.preContent = nil
-			s.pending = append(s.pending, event)
+			s.queuePreContent(event, true)
 		default:
-			if s.committed {
+			if s.committed() {
+				if len(s.preContent) > 0 {
+					s.queuePreContent(event, false)
+					continue
+				}
 				return event, nil
 			}
-			s.committed = true
-			s.pending = append(s.pending, s.preContent...)
-			s.preContent = nil
-			s.pending = append(s.pending, event)
+			s.commitState.Store(streamRetryStateCommitted)
+			s.queuePreContent(event, false)
 		}
+	}
+}
+
+func (s *retryingEventStream) queuePreContent(event StreamEvent, terminal bool) {
+	s.pending = append(s.pending, s.preContent...)
+	s.preContent = nil
+	s.pending = append(s.pending, event)
+	if terminal {
+		s.terminal = true
 	}
 }
 
@@ -271,14 +344,24 @@ func (s *retryingEventStream) retry(failure ProviderError) (error, *ProviderErro
 	}
 	lastProviderErr := failure
 	for s.attempts < s.maxAttempts {
-		if err := waitRetry(s.ctx, retryDelay(s.policy, s.attempts, lastProviderErr)); err != nil {
+		if s.commitState.Load() != streamRetryStateRetrying {
+			return nil, &lastProviderErr
+		}
+		if err := waitRetryForStream(s.ctx, retryDelay(s.policy, s.attempts, lastProviderErr), s.commitCh); err != nil {
+			if errors.Is(err, errStreamCommitted) {
+				return nil, &lastProviderErr
+			}
 			return err, nil
+		}
+		if !s.commitState.CompareAndSwap(streamRetryStateRetrying, streamRetryStateAttemptStarted) {
+			return nil, &lastProviderErr
 		}
 		s.attempts++
 		stream, err := s.backend.Stream(s.ctx, s.invocation)
 		if err == nil {
 			s.current = stream
 			s.preContent = nil
+			s.commitState.CompareAndSwap(streamRetryStateAttemptStarted, streamRetryStateOpen)
 			return nil, nil
 		}
 		providerErr, ok := IsProviderError(err)
@@ -287,6 +370,9 @@ func (s *retryingEventStream) retry(failure ProviderError) (error, *ProviderErro
 		}
 		lastProviderErr = providerErr
 		if !providerErr.Retryable || s.attempts >= s.maxAttempts {
+			return nil, &lastProviderErr
+		}
+		if !s.commitState.CompareAndSwap(streamRetryStateAttemptStarted, streamRetryStateRetrying) {
 			return nil, &lastProviderErr
 		}
 	}
