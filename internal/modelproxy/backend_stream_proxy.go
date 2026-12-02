@@ -347,8 +347,17 @@ func (p *Proxy) pipeBackendEventStream(w http.ResponseWriter, r *http.Request, s
 			switch event := read.event.(type) {
 			case StreamStarted, StreamNotice, StreamUsageUpdate:
 				if !committed {
-					result.buffered = append(result.buffered, read.event)
-					continue
+					if len(result.buffered) >= 64 {
+						commit()
+						if err := flushBuffered(); err != nil {
+							result.failed = true
+							result.localErr = err
+							return result
+						}
+					} else {
+						result.buffered = append(result.buffered, read.event)
+						continue
+					}
 				}
 			case StreamFailed:
 				if !committed {
