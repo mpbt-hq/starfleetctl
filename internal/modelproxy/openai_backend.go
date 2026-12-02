@@ -25,16 +25,20 @@ import (
 // The supplied client is used as-is; request contexts bound unary calls while
 // streams may run for the full model turn.
 type OpenAIBackendConfig struct {
-	BaseURL string
-	APIKey  string
-	Client  *http.Client
+	BaseURL     string
+	APIKey      string
+	Client      *http.Client
+	OpenCodeZen bool
+	UserAgent   string
 }
 
 // OpenAIBackend implements Backend using /models and /chat/completions.
 type OpenAIBackend struct {
-	baseURL string
-	apiKey  string
-	client  *http.Client
+	baseURL     string
+	apiKey      string
+	client      *http.Client
+	openCodeZen bool
+	userAgent   string
 }
 
 // NewOpenAIBackend creates an HTTP adapter. BaseURL may include a version
@@ -55,10 +59,30 @@ func NewOpenAIBackend(cfg OpenAIBackendConfig) (*OpenAIBackend, error) {
 	if client == nil {
 		client = http.DefaultClient
 	}
-	return &OpenAIBackend{baseURL: baseURL, apiKey: cfg.APIKey, client: client}, nil
+	return &OpenAIBackend{
+		baseURL: baseURL, apiKey: cfg.APIKey, client: client,
+		openCodeZen: cfg.OpenCodeZen, userAgent: cfg.UserAgent,
+	}, nil
 }
 
-func (b *OpenAIBackend) newRequest(ctx context.Context, method, path string, body []byte) (*http.Request, error) {
+// OpenCodeZenBackend applies the OpenCode Zen request identity and tool-gate
+// translation while retaining the transport-independent Backend contract.
+type OpenCodeZenBackend struct {
+	*OpenAIBackend
+}
+
+// NewOpenCodeZenBackend creates an OpenAI-compatible backend with the Zen
+// identity headers and required tool-gate transformation enabled.
+func NewOpenCodeZenBackend(cfg OpenAIBackendConfig) (*OpenCodeZenBackend, error) {
+	cfg.OpenCodeZen = true
+	backend, err := NewOpenAIBackend(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &OpenCodeZenBackend{OpenAIBackend: backend}, nil
+}
+
+func (b *OpenAIBackend) newRequest(ctx context.Context, method, path string, body []byte, inv *Invocation) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, b.baseURL+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -66,7 +90,68 @@ func (b *OpenAIBackend) newRequest(ctx context.Context, method, path string, bod
 	if b.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+b.apiKey)
 	}
+	if b.openCodeZen && inv != nil {
+		b.applyOpenCodeZenHeaders(req, *inv)
+	}
 	return req, nil
+}
+
+func (b *OpenAIBackend) applyOpenCodeZenHeaders(req *http.Request, inv Invocation) {
+	metadata := inv.Metadata
+	get := func(key string) string {
+		if metadata == nil {
+			return ""
+		}
+		return metadata[key]
+	}
+	userAgent := get(InvocationMetadataOpenCodeUserAgent)
+	if userAgent == "" || !strings.HasPrefix(userAgent, "opencode/") || !strings.Contains(userAgent, "ai-sdk/") {
+		userAgent = b.userAgent
+		if userAgent == "" {
+			userAgent = defaultOpenCodeZenUserAgent
+		}
+	}
+	req.Header.Set("User-Agent", userAgent)
+
+	session := get(InvocationMetadataOpenCodeSessionID)
+	if session == "" {
+		session = get(InvocationMetadataOpenCodeSession)
+	}
+	if session != "" {
+		req.Header.Set("x-opencode-session", session)
+		req.Header.Set("x-opencode-session-id", session)
+	}
+	client := get(InvocationMetadataOpenCodeClient)
+	if client == "" {
+		client = "cli"
+	}
+	req.Header.Set("x-opencode-client", client)
+	project := get(InvocationMetadataOpenCodeProject)
+	if project == "" {
+		project = "global"
+	}
+	req.Header.Set("x-opencode-project", project)
+	if requestID := get(InvocationMetadataOpenCodeRequest); requestID != "" {
+		req.Header.Set("x-opencode-request", requestID)
+	}
+}
+
+func (b *OpenAIBackend) marshalChatRequest(inv Invocation, streaming bool) ([]byte, error) {
+	wire, err := openAIRequest(inv, streaming)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(wire)
+	if err != nil {
+		return nil, err
+	}
+	if b.openCodeZen {
+		body, err = ensureZenTools(body)
+		if err != nil {
+			return nil, fmt.Errorf("modelproxy: prepare OpenCode Zen request: %w", err)
+		}
+	}
+	return body, nil
 }
 
 type openAIModelList struct {
@@ -91,7 +176,7 @@ type openAIModelList struct {
 
 // Models discovers and normalizes the provider's model catalog.
 func (b *OpenAIBackend) Models(ctx context.Context) (ModelCatalog, error) {
-	req, err := b.newRequest(ctx, http.MethodGet, "/models", nil)
+	req, err := b.newRequest(ctx, http.MethodGet, "/models", nil, nil)
 	if err != nil {
 		return ModelCatalog{}, err
 	}
@@ -278,15 +363,11 @@ func encodeOpenAIInputParts(parts []InputPart) (any, error) {
 
 // Invoke performs one non-streaming chat completion.
 func (b *OpenAIBackend) Invoke(ctx context.Context, inv Invocation) (BackendResponse, error) {
-	wire, err := openAIRequest(inv, false)
+	body, err := b.marshalChatRequest(inv, false)
 	if err != nil {
 		return BackendResponse{}, err
 	}
-	body, err := json.Marshal(wire)
-	if err != nil {
-		return BackendResponse{}, err
-	}
-	req, err := b.newRequest(ctx, http.MethodPost, "/chat/completions", body)
+	req, err := b.newRequest(ctx, http.MethodPost, "/chat/completions", body, &inv)
 	if err != nil {
 		return BackendResponse{}, err
 	}
@@ -478,15 +559,11 @@ func normalizeOpenAIStreamError(message, providerType, code string) ProviderErro
 // returned synchronously; subsequent provider and transport failures are
 // delivered as terminal StreamFailed events.
 func (b *OpenAIBackend) Stream(ctx context.Context, inv Invocation) (EventStream, error) {
-	wire, err := openAIRequest(inv, true)
+	body, err := b.marshalChatRequest(inv, true)
 	if err != nil {
 		return nil, err
 	}
-	body, err := json.Marshal(wire)
-	if err != nil {
-		return nil, err
-	}
-	req, err := b.newRequest(ctx, http.MethodPost, "/chat/completions", body)
+	req, err := b.newRequest(ctx, http.MethodPost, "/chat/completions", body, &inv)
 	if err != nil {
 		return nil, err
 	}
