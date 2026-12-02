@@ -235,10 +235,10 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 				s.preContent = append(s.preContent, event)
 			}
 		case StreamContentDelta, StreamToolCallDelta:
-			if s.committed {
+			if s.committed.Load() {
 				return event, nil
 			}
-			s.committed = true
+			s.committed.Store(true)
 			s.pending = append(s.pending, s.preContent...)
 			s.preContent = nil
 			s.pending = append(s.pending, event)
@@ -266,10 +266,10 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 			s.preContent = nil
 			s.pending = append(s.pending, event)
 		default:
-			if s.committed {
+			if s.committed.Load() {
 				return event, nil
 			}
-			s.committed = true
+			s.committed.Store(true)
 			s.pending = append(s.pending, s.preContent...)
 			s.preContent = nil
 			s.pending = append(s.pending, event)
