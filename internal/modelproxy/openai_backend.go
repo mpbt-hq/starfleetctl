@@ -71,21 +71,21 @@ func (b *OpenAIBackend) newRequest(ctx context.Context, method, path string, bod
 
 type openAIModelList struct {
 	Data []struct {
-		ID           string            `json:"id"`
-		Object       string            `json:"object"`
-		Created      int64             `json:"created"`
-		OwnedBy      string            `json:"owned_by"`
-		DisplayName  string            `json:"display_name"`
-		Label        string            `json:"label"`
-		Name         string            `json:"name"`
-		ContextLimit int               `json:"context_length"`
-		Context      int               `json:"context"`
-		ContextWindow int              `json:"context_window"`
-		OutputLimit  int               `json:"max_output_tokens"`
-		Output       int               `json:"output"`
-		Capabilities []string          `json:"capabilities"`
-		Caps         []string          `json:"caps"`
-		Metadata     map[string]string `json:"metadata"`
+		ID            string            `json:"id"`
+		Object        string            `json:"object"`
+		Created       int64             `json:"created"`
+		OwnedBy       string            `json:"owned_by"`
+		DisplayName   string            `json:"display_name"`
+		Label         string            `json:"label"`
+		Name          string            `json:"name"`
+		ContextLimit  int               `json:"context_length"`
+		Context       int               `json:"context"`
+		ContextWindow int               `json:"context_window"`
+		OutputLimit   int               `json:"max_output_tokens"`
+		Output        int               `json:"output"`
+		Capabilities  []string          `json:"capabilities"`
+		Caps          []string          `json:"caps"`
+		Metadata      map[string]string `json:"metadata"`
 	} `json:"data"`
 }
 
