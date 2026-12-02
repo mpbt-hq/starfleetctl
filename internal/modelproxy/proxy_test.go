@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/metux/starfleetctl/internal/config"
 )
@@ -413,11 +414,13 @@ func TestChatStreamingPassthrough(t *testing.T) {
 // structured error event + [DONE] instead of returning a silently truncated
 // stream.
 func TestChatStreamingInterrupted(t *testing.T) {
+	var calls atomic.Int32
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/models" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": "m1"}}})
 			return
 		}
+		calls.Add(1)
 		hj := w.(http.Hijacker)
 		conn, buf, err := hj.Hijack()
 		if err != nil {
@@ -430,7 +433,7 @@ func TestChatStreamingInterrupted(t *testing.T) {
 		_ = buf.Flush()
 		conn.Close()
 	})
-	p, _ := testProxy(t, upstream)
+	p, _ := testProxyRetries(t, upstream, 2)
 	resp := postChat(t, p, "m1", true)
 	if resp.StatusCode != 200 {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
@@ -440,8 +443,370 @@ func TestChatStreamingInterrupted(t *testing.T) {
 	if !strings.Contains(s, "stream_interrupted") {
 		t.Fatalf("missing error event after interrupted stream: %q", s)
 	}
+	if strings.Count(s, "stream_interrupted") != 1 || strings.Count(s, `"hi"`) != 1 {
+		t.Fatalf("interrupted stream contains duplicated output: %q", s)
+	}
 	if !strings.Contains(s, "data: [DONE]") {
 		t.Fatalf("missing [DONE] after interrupted stream: %q", s)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream calls = %d, want 1 after client-visible content", calls.Load())
+	}
+}
+
+// TestChatStreamingFlushesBeforeUpstreamCompletes proves the proxy flushes a
+// complete SSE event to a real HTTP client while the upstream is still open.
+func TestChatStreamingFlushesBeforeUpstreamCompletes(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseUpstream := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	defer releaseUpstream()
+
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": "m1"}}})
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+		<-release
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		w.(http.Flusher).Flush()
+	})
+	p, _ := testProxy(t, upstream)
+	proxyServer := httptest.NewServer(p)
+	defer proxyServer.Close()
+
+	req, err := http.NewRequest(http.MethodPost, proxyServer.URL+"/v1/chat/completions", strings.NewReader(`{"model":"m1","messages":[],"stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("proxy did not flush response headers before upstream completed: %v", err)
+	}
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read first SSE line: %v", err)
+	}
+	if !strings.Contains(line, `"first"`) {
+		t.Fatalf("first streamed line = %q, want first content chunk", line)
+	}
+	releaseUpstream()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+}
+
+// TestChatStreamingPrecontentKeepaliveEndsWithoutRetry verifies that once a
+// downstream keepalive commits the response, an upstream interruption is
+// terminal and the proxy does not retry another model.
+func TestChatStreamingPrecontentKeepaliveEndsWithoutRetry(t *testing.T) {
+	var calls atomic.Int32
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseUpstream := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	defer releaseUpstream()
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": "m1"}}})
+			return
+		}
+		if calls.Add(1) == 1 {
+			// The upstream must commit its response headers before becoming
+			// silent; otherwise the proxy is still waiting in Client.Do and
+			// cannot yet send downstream SSE keepalives.
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-release
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	})
+	p, _ := testProxyRetries(t, upstream, 2)
+	proxyServer := httptest.NewServer(p)
+	defer proxyServer.Close()
+
+	req, err := http.NewRequest(http.MethodPost, proxyServer.URL+"/v1/chat/completions", strings.NewReader("{\"model\":\"m1\",\"messages\":[],\"stream\":true}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := (&http.Client{Timeout: 8 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("proxy did not send a pre-content keepalive: %v", err)
+	}
+	reader := bufio.NewReader(resp.Body)
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read pre-content keepalive: %v", err)
+	}
+	if !strings.Contains(line, ": keepalive") {
+		t.Fatalf("first downstream SSE line = %q, want keepalive comment", line)
+	}
+	releaseUpstream()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read terminal SSE error: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Length"); got != "" {
+		t.Fatalf("downstream Content-Length = %q, want removed for transformed SSE stream", got)
+	}
+	if strings.Contains(string(body), "recovered") || !strings.Contains(string(body), "stream_interrupted") ||
+		!strings.Contains(string(body), "data: [DONE]") {
+		t.Fatalf("committed stream must end with one terminal interruption error: %q", body)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream calls = %d, want 1 after downstream headers were committed", calls.Load())
+	}
+}
+// TestChatStreamingFailureUpdatesStrategyMetrics verifies an interrupted
+// client-visible stream is counted as a strategy failure and is not rerouted.
+func TestChatStreamingFailureUpdatesStrategyMetrics(t *testing.T) {
+	var calls atomic.Int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": "m1"}, {"id": "m2"}}})
+			return
+		}
+		calls.Add(1)
+		hj := w.(http.Hijacker)
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		defer conn.Close()
+		_, _ = fmt.Fprint(buf, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+		_, _ = fmt.Fprint(buf, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+		_ = buf.Flush()
+		conn.Close()
+	})
+	srv := httptest.NewServer(upstream)
+	t.Cleanup(srv.Close)
+	cfg := &Config{
+		ListenAddr: "127.0.0.1:1",
+		Providers: []Provider{
+			{ID: "upstream", Name: "Upstream", BaseURL: srv.URL, APIKey: "k", MaxRetries: 2, RetryDelayMS: 1},
+			{ID: "meta-model", Name: "Meta Models", Type: typeMetaModel},
+		},
+		Strategies: []config.ModelProxyStrategy{{
+			ID: "heavy", Strategy: "fallback",
+			Models: []config.ModelProxyStrategyModel{
+				{ID: "m1", Provider: "upstream", Priority: 1},
+				{ID: "m2", Provider: "upstream", Priority: 2},
+			},
+		}},
+	}
+	p := New(cfg)
+	resp := postChat(t, p, "heavy", true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), "stream_interrupted") {
+		t.Fatalf("missing interrupted stream error: %q", body)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream calls = %d, want 1; stream must not reroute after content", calls.Load())
+	}
+	ss := p.getStrategy("heavy")
+	metrics := ss.ModelMetrics["m1"]
+	metrics.mu.Lock()
+	defer metrics.mu.Unlock()
+	if metrics.ErrorCount != 1 || metrics.ConsecutiveFailures != 1 {
+		t.Fatalf("m1 metrics = %+v, want one consecutive failure", metrics)
+	}
+}
+
+// TestChatNonStreamingReadErrorUpdatesStrategyMetrics verifies that a body
+// read failure after a successful HTTP response is recorded as a strategy
+// failure rather than a successful request.
+func TestChatNonStreamingReadErrorUpdatesStrategyMetrics(t *testing.T) {
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": "m1"}, {"id": "m2"}}})
+			return
+		}
+		hj := w.(http.Hijacker)
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_, _ = fmt.Fprint(buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{\"choices\":[]}")
+		_ = buf.Flush()
+		_ = conn.Close()
+	})
+	srv := httptest.NewServer(upstream)
+	t.Cleanup(srv.Close)
+	cfg := &Config{
+		ListenAddr: "127.0.0.1:1",
+		Providers: []Provider{
+			{ID: "upstream", Name: "Upstream", BaseURL: srv.URL, APIKey: "k"},
+			{ID: "meta-model", Name: "Meta Models", Type: typeMetaModel},
+		},
+		Strategies: []config.ModelProxyStrategy{{
+			ID: "heavy", Strategy: "fallback",
+			Models: []config.ModelProxyStrategyModel{
+				{ID: "m1", Provider: "upstream", Priority: 1},
+				{ID: "m2", Provider: "upstream", Priority: 2},
+			},
+		}},
+	}
+	p := New(cfg)
+	resp := postChat(t, p, "heavy", false)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", resp.StatusCode)
+	}
+	ss := p.getStrategy("heavy")
+	metrics := ss.ModelMetrics["m1"]
+	metrics.mu.Lock()
+	defer metrics.mu.Unlock()
+	if metrics.ErrorCount != 1 || metrics.ConsecutiveFailures != 1 {
+		t.Fatalf("m1 metrics = %+v, want one body-read failure", metrics)
+	}
+}
+
+// TestChatStreamingRetriesInterruptedBeforeContent verifies that an upstream
+// disconnect before any model content is exposed is retried transparently.
+func TestChatStreamingRetriesInterruptedBeforeContent(t *testing.T) {
+	var calls atomic.Int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": "m1"}}})
+			return
+		}
+		if calls.Add(1) == 1 {
+			hj := w.(http.Hijacker)
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			_, _ = fmt.Fprint(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: ping\n\n")
+			_ = conn.Close()
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	})
+	p, _ := testProxyRetries(t, upstream, 0)
+	resp := postChat(t, p, "m1", true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	s := string(body)
+	if strings.Contains(s, "stream_interrupted") || strings.Contains(s, ": ping") || !strings.Contains(s, "recovered") {
+		t.Fatalf("client should see only the successful retry, got %q", s)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("upstream calls = %d, want 2", calls.Load())
+	}
+}
+
+// TestChatStreamingInterruptedBeforeContentReroutesStrategy verifies that a
+// pre-content disconnect opens the failing model and falls back to the next
+// strategy model without committing an error or partial stream to the client.
+func TestChatStreamingInterruptedBeforeContentReroutesStrategy(t *testing.T) {
+	var callsMu sync.Mutex
+	var gotModels []string
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": "m1"}, {"id": "m2"}}})
+			return
+		}
+		var req map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		callsMu.Lock()
+		gotModels = append(gotModels, req["model"])
+		call := len(gotModels)
+		callsMu.Unlock()
+		if call == 1 {
+			hj := w.(http.Hijacker)
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			_, _ = fmt.Fprint(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: ping\n\n")
+			_ = conn.Close()
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"fallback\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	})
+	srv := httptest.NewServer(upstream)
+	t.Cleanup(srv.Close)
+	cfg := &Config{
+		ListenAddr: "127.0.0.1:1",
+		Providers: []Provider{
+			{ID: "upstream", Name: "Upstream", BaseURL: srv.URL, APIKey: "k", MaxRetries: 1, RetryDelayMS: 1},
+			{ID: "meta-model", Name: "Meta Models", Type: typeMetaModel},
+		},
+		Strategies: []config.ModelProxyStrategy{{
+			ID: "heavy", Strategy: "fallback",
+			Models: []config.ModelProxyStrategyModel{
+				{ID: "m1", Provider: "upstream", Priority: 1},
+				{ID: "m2", Provider: "upstream", Priority: 2},
+			},
+		}},
+	}
+	p := New(cfg)
+	resp := postChat(t, p, "heavy", true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	s := string(body)
+	if strings.Contains(s, "stream_interrupted") || strings.Contains(s, ": ping") || !strings.Contains(s, "fallback") {
+		t.Fatalf("client should see only fallback stream, got %q", s)
+	}
+	callsMu.Lock()
+	defer callsMu.Unlock()
+	if len(gotModels) != 2 || gotModels[0] != "m1" || gotModels[1] != "m2" {
+		t.Fatalf("upstream models = %v, want [m1 m2]", gotModels)
+	}
+	ss := p.getStrategy("heavy")
+	metrics := ss.ModelMetrics["m1"]
+	metrics.mu.Lock()
+	defer metrics.mu.Unlock()
+	if metrics.ErrorCount != 1 || metrics.ConsecutiveFailures != 1 {
+		t.Fatalf("m1 metrics = %+v, want one pre-content failure", metrics)
+	}
+}
+
+// TestChatStreamingCompletesErrorEvent verifies that an upstream structured
+// error without a [DONE] sentinel is properly terminated by the proxy.
+func TestChatStreamingCompletesErrorEvent(t *testing.T) {
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": "m1"}}})
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"backend failed\"}}\n\n")
+	})
+	p, _ := testProxy(t, upstream)
+	resp := postChat(t, p, "m1", true)
+	body, _ := io.ReadAll(resp.Body)
+	s := string(body)
+	if !strings.Contains(s, "backend failed") || !strings.Contains(s, "data: [DONE]") {
+		t.Fatalf("structured error stream must end with [DONE], got %q", s)
 	}
 }
 

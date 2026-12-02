@@ -260,6 +260,10 @@ func (rw *responseRecorder) WriteHeader(statusCode int) {
 	rw.ResponseWriter.WriteHeader(statusCode)
 }
 
+func (rw *responseRecorder) Unwrap() http.ResponseWriter {
+	return rw.ResponseWriter
+}
+
 func (p *Proxy) logf(format string, args ...any) {
 	p.logger.Printf("[model-proxy] "+format, args...)
 }
@@ -1390,8 +1394,81 @@ func (p *Proxy) forwardChat(w http.ResponseWriter, r *http.Request, prov *Provid
 	var lastErr error
 	retries := 0
 	writeHeaders := true
+	headersCommitted := false
 	skipSaturationWait := false // skip waitForSaturationGate after recording saturation for retry
 	startTime := time.Now()
+	rerouteStrategy := func(strat *StrategyState, attempt *int) bool {
+		oldModel := model
+		var oldBreaker *CircuitBreakerState
+		oldBreakerState := CircuitBreakerClosed
+		oldBreakerChange := time.Time{}
+		strat.mu.Lock()
+		if cb := strat.CircuitBreakers[oldModel]; cb != nil {
+			oldBreaker = cb
+			cb.mu.Lock()
+			oldBreakerState = cb.State
+			oldBreakerChange = cb.LastStateChange
+			cb.State = CircuitBreakerOpen
+			cb.LastStateChange = time.Now()
+			cb.mu.Unlock()
+		}
+		strat.mu.Unlock()
+		newModel, newProv, err := p.routeStrategyModel(strat, sessionID, requestedModel)
+		if err != nil || newProv == nil || newModel == oldModel {
+			if oldBreaker != nil {
+				oldBreaker.mu.Lock()
+				oldBreaker.State = oldBreakerState
+				oldBreaker.LastStateChange = oldBreakerChange
+				oldBreaker.mu.Unlock()
+			}
+			p.logf("%s/%s: no alternative model available in strategy %s", ship, prov.ID, strat.Name)
+			return false
+		}
+		p.logf("%s/%s: switched to model %s (provider %s) for retry", ship, prov.ID, newModel, newProv.ID)
+		model, prov = newModel, newProv
+		nonStreamTimeout = time.Duration(prov.Timeout)
+		if nonStreamTimeout <= 0 {
+			if prov.Type == "opencode-zen" {
+				nonStreamTimeout = 15 * time.Second
+			} else {
+				nonStreamTimeout = 30 * time.Second
+			}
+		}
+		nonStreamClient = &http.Client{Timeout: nonStreamTimeout}
+		responseHeaderTimeout = 30 * time.Second
+		if prov.ResponseHeaderTimeout > 0 {
+			responseHeaderTimeout = prov.ResponseHeaderTimeout
+		}
+		streamTransport = &http.Transport{
+			DialContext: (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext,
+			ResponseHeaderTimeout: responseHeaderTimeout,
+			ExpectContinueTimeout: 1 * time.Second,
+			IdleConnTimeout: 90 * time.Second,
+			TLSHandshakeTimeout: 10 * time.Second,
+		}
+		streamClient = &http.Client{Transport: streamTransport}
+		var modelInfo *config.ModelProxyStrategyModel
+		for _, s := range p.cfg.Strategies {
+			if s.ID == strat.Name {
+				modelInfo = s.GetModelByID(newModel)
+				break
+			}
+		}
+		if modelInfo != nil {
+			effectiveLimit = modelInfo.ContextWindow
+		}
+		if effectiveLimit == 0 {
+			effectiveLimit = strat.EffectiveLimit
+		}
+		if effectiveLimit > 0 {
+			w.Header().Set("X-Context-Limit", fmt.Sprintf("%d", effectiveLimit))
+		}
+		*attempt = 0
+		retries = 0
+		writeHeaders = true
+		skipSaturationWait = false
+		return true
+	}
 	for attempt := 1; attempt <= attempts; attempt++ {
 		// Wait for saturation gate (global cooldown per provider), unless we just
 		// recorded saturation and are about to retry (we already slept RetryDelayMS)
@@ -1567,100 +1644,35 @@ func (p *Proxy) forwardChat(w http.ResponseWriter, r *http.Request, prov *Provid
 		p.clearSaturation(prov.ID)
 
 		if streaming {
-			usage, failed, retryEarly := p.pipeSSE(w, resp, writeHeaders, attempt < attempts, attempt == 1 && attempts <= 1, prov, ship)
+			usage, failed, retryEarly, interruptedEarly := p.pipeSSE(w, resp, writeHeaders, &headersCommitted, attempt < attempts, attempt == 1 && attempts <= 1, prov, ship)
 			if retryEarly {
+				if interruptedEarly {
+					if strat := p.getStrategyForModel(requestedModel); strat != nil {
+						failedProvider := prov.ID
+						failedRetries := retries
+						p.recordStrategyMetrics(strat, model, time.Since(startTime), 0, fmt.Errorf("upstream stream interrupted before content"))
+						p.checkCircuitBreaker(strat, model)
+						if rerouteStrategy(strat, &attempt) {
+							p.tracker.record(ship, failedProvider, requestedModel, usage, failedRetries, true)
+							continue
+						}
+					}
+				}
 				if attempts < 2 {
-					// upstream fault on a single-attempt budget: lift once so the
-					// loop actually performs the extra attempt (bounded — a repeat
-					// on attempt 2 finds attempts already at its limit)
+					// A pre-content failure on a single-attempt budget gets one
+					// bounded extra attempt; a repeat on attempt 2 cannot extend it.
 					attempts = 2
-					p.logf("%s/%s: upstream fault in stream on attempt 1 — extending budget to 2 attempts", ship, prov.ID)
+					p.logf("%s/%s: pre-content stream failure on attempt 1 — extending budget to 2 attempts", ship, prov.ID)
 				}
 				p.logf("%s/%s: retryable streamed error before content (attempt %d/%d) — retrying", ship, prov.ID, attempt, attempts)
 				retries++
-				writeHeaders = false
+				writeHeaders = true
 				time.Sleep(time.Duration(prov.RetryDelayMS) * time.Millisecond)
 				continue
 			}
-			// Stream interrupted (failed=true) — treat as retryable to try next model in strategy
-			if failed && (attempt < attempts || (attempt == attempts && attempts == 1)) {
-				p.logf("%s/%s: stream interrupted (attempt %d/%d) — retrying with next model", ship, prov.ID, attempt, attempts)
-				// Record the failure and check circuit breaker before retrying
-				p.tracker.record(ship, prov.ID, requestedModel, usage, retries, true)
-				strat := p.getStrategyForModel(requestedModel)
-				if strat != nil {
-					p.checkCircuitBreaker(strat, model)
-					// Force circuit breaker open for this model so routeStrategyModel skips it
-					strat.mu.Lock()
-					if cb := strat.CircuitBreakers[model]; cb != nil {
-						cb.mu.Lock()
-						cb.State = CircuitBreakerOpen
-						cb.LastStateChange = time.Now()
-						cb.mu.Unlock()
-					}
-					strat.mu.Unlock()
-					// Re-route to next available model in strategy
-					newModel, newProv, err := p.routeStrategyModel(strat, sessionID, requestedModel)
-					if err == nil && newProv != nil && newModel != model {
-						p.logf("%s/%s: switched to model %s (provider %s) for retry", ship, prov.ID, newModel, newProv.ID)
-						model = newModel
-						prov = newProv
-						// Recreate HTTP clients with new provider's settings
-						if prov.Type == "opencode-zen" {
-							nonStreamTimeout = 15 * time.Second
-						} else {
-							nonStreamTimeout = 30 * time.Second
-						}
-						nonStreamTimeout = time.Duration(prov.Timeout)
-						// Recreate non-streaming client
-						nonStreamClient = &http.Client{Timeout: nonStreamTimeout}
-						// Response header timeout
-						responseHeaderTimeout = 30 * time.Second
-						if prov.ResponseHeaderTimeout > 0 {
-							responseHeaderTimeout = prov.ResponseHeaderTimeout
-						}
-						// Recreate streaming transport and client
-						streamTransport = &http.Transport{
-							DialContext: (&net.Dialer{
-								Timeout:   connectTimeout,
-								KeepAlive: 30 * time.Second,
-							}).DialContext,
-							ResponseHeaderTimeout: responseHeaderTimeout,
-							ExpectContinueTimeout: 1 * time.Second,
-							IdleConnTimeout:       90 * time.Second,
-							TLSHandshakeTimeout:   10 * time.Second,
-						}
-						streamClient = &http.Client{Transport: streamTransport}
-						// Update effective limit for new model
-						var modelInfo *config.ModelProxyStrategyModel
-						for _, s := range p.cfg.Strategies {
-							if s.ID == strat.Name {
-								modelInfo = s.GetModelByID(newModel)
-								break
-							}
-						}
-						if modelInfo != nil {
-							effectiveLimit = modelInfo.ContextWindow
-						}
-						if effectiveLimit == 0 {
-							effectiveLimit = strat.EffectiveLimit
-						}
-						if effectiveLimit > 0 {
-							w.Header().Set("X-Context-Limit", fmt.Sprintf("%d", effectiveLimit))
-						}
-						// Reset attempt to allow full retry budget for new model
-						attempt = 0 // will be incremented to 1 by loop
-						retries = 0
-						writeHeaders = true
-						skipSaturationWait = false
-						continue
-					}
-					p.logf("%s/%s: no alternative model available in strategy %s", ship, prov.ID, strat.Name)
-				}
-				retries++
-				writeHeaders = false
-				time.Sleep(time.Duration(prov.RetryDelayMS) * time.Millisecond)
-				continue
+			var streamErr error
+			if failed {
+				streamErr = fmt.Errorf("upstream stream failed or was interrupted")
 			}
 			p.tracker.record(ship, prov.ID, requestedModel, usage, retries, failed)
 			if strat := p.getStrategyForModel(requestedModel); strat != nil {
@@ -1668,7 +1680,7 @@ func (p *Proxy) forwardChat(w http.ResponseWriter, r *http.Request, prov *Provid
 				if usage != nil {
 					tokens = int(usage.PromptTokens + usage.CompletionTokens)
 				}
-				p.recordStrategyMetrics(strat, model, time.Since(startTime), tokens, nil)
+				p.recordStrategyMetrics(strat, model, time.Since(startTime), tokens, streamErr)
 				if failed {
 					p.checkCircuitBreaker(strat, model)
 				}
@@ -1679,7 +1691,7 @@ func (p *Proxy) forwardChat(w http.ResponseWriter, r *http.Request, prov *Provid
 			if err != nil {
 				p.tracker.record(ship, prov.ID, requestedModel, nil, retries, true)
 				if strat := p.getStrategyForModel(requestedModel); strat != nil {
-					p.recordStrategyMetrics(strat, model, time.Since(startTime), 0, respErr)
+					p.recordStrategyMetrics(strat, model, time.Since(startTime), 0, err)
 					p.checkCircuitBreaker(strat, model)
 				}
 				writeErr(w, 502, fmt.Sprintf("upstream %s: read response: %v", prov.ID, err))
@@ -1801,15 +1813,16 @@ func (p *Proxy) clearSaturation(provID string) {
 // trailing usage chunks), whether the stream failed, and whether it aborted
 // early with a retryable error.
 //
-// When writeHeaders is false the caller already committed the response
-// headers (a previous attempt's 200) and the stream is relayed without
-// re-writing them.
+// A pre-content retry is allowed only while no downstream response has
+// been committed. The first keepalive or model event commits the response;
+// every subsequent upstream failure is terminal and must not trigger another
+// attempt.
 //
 // A saturation/overload error (e.g. NIM "ResourceExhausted: Worker local total
 // request limit reached") that arrives as a streamed error event BEFORE any
 // content chunk is NOT relayed: with canRetry set the attempt is aborted
-// (retryEarly=true, nothing written to the client besides the already-committed
-// headers) so the caller can re-dial the request — the worker stays saturated
+// (retryEarly=true, no downstream response committed) so the caller can
+// re-dial the request — the worker stays saturated
 // only briefly and the retry succeeds. Such errors must never reach the client,
 // which would otherwise treat them as hard failures. Mid-stream errors (after
 // content) and errors once the retry budget is exhausted are passed through as
@@ -1817,26 +1830,53 @@ func (p *Proxy) clearSaturation(provID string) {
 //
 // Backend faults reported in the body (upstreamFaultText — e.g. NIM's
 // DEGRADED function, a condition that is never caused by our request) are
-// treated the same way, with one extension: faultRetryOK lets them take one
-// extra attempt even when the configured budget is a single attempt, mirroring
-// the lift done for fault responses with an error status. The caller bounds it
+// treated the same way, with one extension: singleAttemptRetryOK permits one
+// extra attempt for a pre-content backend fault or interrupted stream even when
+// the configured budget is a single attempt. The caller bounds it
 // (lifts attempts to 2), so a persistently broken upstream cannot turn this
 // into a retry storm.
 //
 // When the retry budget is exhausted (canRetry=false) and a saturation error
 // arrives in the stream, the proxy enters a keepalive hold: it sends SSE
-// comment lines (": keepalive\n\n") every 3s to keep the connection alive
-// while waiting for the provider to recover, up to HoldTimeoutMS (default 15s).
-// After the timeout, the final error is relayed to the client.
-func (p *Proxy) pipeSSE(w http.ResponseWriter, resp *http.Response, writeHeaders, canRetry, faultRetryOK bool, prov *Provider, ship string) (*Usage, bool, bool) {
+// comment lines (": keepalive\n\n") every 3s while waiting for first content
+// or provider recovery, up to HoldTimeoutMS (default 15s).
+// After the timeout, the final error is relayed to the client. Pre-content non-comment events are buffered up to 1 MiB.
+// The return values are usage, failed, retryEarly, and interruptedEarly.
+func (p *Proxy) pipeSSE(w http.ResponseWriter, resp *http.Response, writeHeaders bool, headersCommitted *bool, canRetry, singleAttemptRetryOK bool, prov *Provider, ship string) (*Usage, bool, bool, bool) {
 	defer resp.Body.Close()
-	if writeHeaders {
-		for k, vv := range resp.Header {
-			for _, v := range vv {
-				w.Header().Add(k, v)
+	commitHeaders := func() {
+		if *headersCommitted {
+			return
+		}
+		if writeHeaders {
+			for k, vv := range resp.Header {
+				for _, v := range vv {
+					w.Header().Add(k, v)
+				}
 			}
 		}
+		// The proxy injects keepalives and may retry with a different body;
+		// an upstream Content-Length is therefore never valid downstream.
+		w.Header().Del("Content-Length")
+		if w.Header().Get("Content-Type") == "" {
+			w.Header().Set("Content-Type", "text/event-stream")
+		}
 		w.WriteHeader(resp.StatusCode)
+		*headersCommitted = true
+	}
+	writeChunk := func(chunk string) {
+		commitHeaders()
+		_, _ = io.WriteString(w, chunk)
+	}
+	const maxPendingBytes = 1 << 20
+	pendingLines := make([]string, 0, 4)
+	pendingBytes := 0
+	flushPending := func() {
+		for _, line := range pendingLines {
+			writeChunk(line + "\n")
+		}
+		pendingLines = pendingLines[:0]
+		pendingBytes = 0
 	}
 
 	sc := bufio.NewScanner(resp.Body)
@@ -1844,17 +1884,20 @@ func (p *Proxy) pipeSSE(w http.ResponseWriter, resp *http.Response, writeHeaders
 	sawDone := false
 	sawError := false
 	sawContent := false
-	flusher, _ := w.(http.Flusher)
+	responseController := http.NewResponseController(w)
+	flush := func() {
+		_ = responseController.Flush()
+	}
 	var usage *Usage
 	var saturationErrorPayload string
 	inKeepalive := false
 	keepaliveStart := time.Time{}
 
-	// Keepalive ticker for the saturation hold below. It is driven from the
-	// main select loop (never a separate goroutine) because http.ResponseWriter
-	// is not safe for concurrent use.
-	var keepaliveTicker *time.Ticker
-	var keepaliveC <-chan time.Time
+	// Keepalive ticker for the pre-content stream and saturation hold. It is
+	// driven from the main select loop (never a separate goroutine) because
+	// http.ResponseWriter is not safe for concurrent use.
+	keepaliveTicker := time.NewTicker(3 * time.Second)
+	keepaliveC := keepaliveTicker.C
 	stopKeepaliveTicker := func() {
 		if keepaliveTicker != nil {
 			keepaliveTicker.Stop()
@@ -1894,44 +1937,41 @@ func (p *Proxy) pipeSSE(w http.ResponseWriter, resp *http.Response, writeHeaders
 		select {
 		case result, ok := <-scanCh:
 			if !ok {
-				// Scanner finished
+				// Complete structured errors with [DONE]. Pre-content events remain
+				// buffered so an interrupted empty stream can be retried safely.
 				if inKeepalive {
 					p.logf("%s/%s: stream ended during keepalive hold, relaying saturation error", ship, prov.ID)
-					evt := map[string]any{"error": map[string]any{
-						"message": saturationErrorPayload,
-						"code":    "rate_limit_exceeded",
-					}}
+					flushPending()
+					evt := map[string]any{"error": map[string]any{"message": saturationErrorPayload, "code": "rate_limit_exceeded"}}
 					raw, _ := json.Marshal(evt)
-					_, _ = io.WriteString(w, "\ndata: "+string(raw)+"\n\n")
-					_, _ = io.WriteString(w, "data: [DONE]\n\n")
-					if flusher != nil {
-						flusher.Flush()
-					}
+					writeChunk("\ndata: " + string(raw) + "\n\n")
+					writeChunk("data: [DONE]\n\n")
+					flush()
 					stopKeepaliveTicker()
-					return usage, true, false
+					return usage, true, false, false
 				}
 				if !sawDone && !sawError {
-					// The upstream ended without the [DONE] sentinel and without a
-					// structured error event — i.e. a truncated/aborted stream (conn
-					// reset, overload kill, ...) or an empty 200. Emit a structured
-					// error event so opencode's error handling can act on it rather than
-					// silently continuing with half a response.
-					p.logf("stream ended without [DONE] (err=%v) — emitting error event", result.err)
-					evt := map[string]any{"error": map[string]any{
-						"message": "model-proxy: upstream stream interrupted before [DONE]",
-						"code":    "stream_interrupted",
-					}}
-					raw, _ := json.Marshal(evt)
-					_, _ = io.WriteString(w, "\ndata: "+string(raw)+"\n\n")
-					_, _ = io.WriteString(w, "data: [DONE]\n\n")
-					if flusher != nil {
-						flusher.Flush()
+					if !sawContent && !*headersCommitted && (canRetry || singleAttemptRetryOK) {
+						stopKeepaliveTicker()
+						return usage, true, true, true
 					}
+					p.logf("stream ended without [DONE] (err=%v) — emitting error event", result.err)
+					flushPending()
+					evt := map[string]any{"error": map[string]any{"message": "model-proxy: upstream stream interrupted before [DONE]", "code": "stream_interrupted"}}
+					raw, _ := json.Marshal(evt)
+					writeChunk("\ndata: " + string(raw) + "\n\n")
+					writeChunk("data: [DONE]\n\n")
+					flush()
 					stopKeepaliveTicker()
-					return usage, true, false
+					return usage, true, false, false
 				}
+				flushPending()
+				if sawError && !sawDone {
+					writeChunk("data: [DONE]\n\n")
+				}
+				flush()
 				stopKeepaliveTicker()
-				return usage, false, false
+				return usage, sawError, false, false
 			}
 
 			line := result.line
@@ -1939,58 +1979,81 @@ func (p *Proxy) pipeSSE(w http.ResponseWriter, resp *http.Response, writeHeaders
 			if strings.HasPrefix(trimmed, "data:") {
 				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 				if payload == "[DONE]" {
+					flushPending()
 					sawDone = true
 					stopKeepaliveTicker()
-				} else if strings.HasPrefix(payload, "{") && strings.Contains(payload, "\"error\"") {
-					// A streamed error event. Before any content chunk a retryable
-					// overload/rate-limit error — or a backend fault such as a
-					// DEGRADED function reported inside a 200 stream — is aborted
-					// for a clean retry; everything else is passed through and
-					// remembered so we don't append our own error on EOF.
+					writeChunk(line + "\n")
+					flush()
+					continue
+				}
+				if strings.HasPrefix(payload, "{") && strings.Contains(payload, "\"error\"") {
 					retryable := retryableErrorText(payload)
 					fault := upstreamFaultText(payload)
-					if !sawContent && (retryable || fault) && (canRetry || (fault && faultRetryOK)) {
+					if !sawContent && !*headersCommitted && (retryable || fault) && (canRetry || (fault && singleAttemptRetryOK)) {
 						stopKeepaliveTicker()
-						return nil, true, true
+						return nil, true, true, false
 					}
-					// Saturation error after retry budget exhausted: enter keepalive hold
 					if !sawContent && !canRetry && retryable {
+						flushPending()
 						saturationErrorPayload = payload
 						inKeepalive = true
 						keepaliveStart = time.Now()
-						keepaliveTicker = time.NewTicker(3 * time.Second)
-						keepaliveC = keepaliveTicker.C
-						// Don't write the error yet; keep the stream open until the
-						// hold timeout or EOF (driven by the <-keepaliveC case below).
 						continue
 					}
 					sawError = true
-					_, _ = io.WriteString(w, line+"\n\n")
-					if flusher != nil {
-						flusher.Flush()
-					}
+					stopKeepaliveTicker()
+					flushPending()
+					writeChunk(line + "\n\n")
+					flush()
 					continue
-				} else if strings.HasPrefix(payload, "{") {
+				}
+				if strings.HasPrefix(payload, "{") {
 					if strings.Contains(payload, "\"choices\"") {
 						sawContent = true
+						flushPending()
 					}
-					// Upstreams (notably NIM) repeat the usage block on several
-					// trailing chunks with a growing counter — the last one holds
-					// the final values, so last-wins instead of accumulating.
 					if u := extractStreamUsage([]byte(payload)); u != nil {
 						usage = u
 					}
 				}
 			}
-			_, _ = io.WriteString(w, line+"\n")
-			if strings.TrimSpace(line) == "" {
-				if flusher != nil {
-					flusher.Flush()
+			if !sawContent {
+				// Upstream comments are transport-level keepalives, not model
+				// output. Drop them; the proxy emits its own bounded-cadence
+				// keepalive below. Also discard empty separators when no event
+				// data is pending, so repeated comment frames cannot grow memory.
+				if strings.HasPrefix(trimmed, ":") || (trimmed == "" && len(pendingLines) == 0) {
+					continue
+				}
+				pendingBytes += len(line) + 1
+				if pendingBytes > maxPendingBytes {
+					p.logf("%s/%s: pre-content SSE buffer exceeded %d bytes", ship, prov.ID, maxPendingBytes)
+					evt := map[string]any{"error": map[string]any{"message": "model-proxy: upstream sent too much data before model content", "code": "precontent_buffer_exceeded"}}
+					raw, _ := json.Marshal(evt)
+					writeChunk("data: " + string(raw) + "\n\n")
+					writeChunk("data: [DONE]\n\n")
+					flush()
+					stopKeepaliveTicker()
+					return usage, true, false, false
+				}
+				pendingLines = append(pendingLines, line)
+			} else {
+				writeChunk(line + "\n")
+				if strings.TrimSpace(line) == "" {
+					flush()
 				}
 			}
 		case <-keepaliveC:
-			// Saturation hold tick (see the keepaliveTicker setup above).
+			// Keep the downstream SSE connection alive even while waiting for
+			// the first model chunk. Committing a 200 response with a comment
+			// does not prevent retries; headersCommitted spans retry attempts.
+			if !inKeepalive && !sawContent {
+				writeChunk(": keepalive\n\n")
+				flush()
+				continue
+			}
 			if !inKeepalive {
+				stopKeepaliveTicker()
 				continue
 			}
 			if time.Since(keepaliveStart) >= time.Duration(prov.HoldTimeoutMS)*time.Millisecond {
@@ -2001,21 +2064,18 @@ func (p *Proxy) pipeSSE(w http.ResponseWriter, resp *http.Response, writeHeaders
 					"code":    "rate_limit_exceeded",
 				}}
 				raw, _ := json.Marshal(evt)
-				_, _ = io.WriteString(w, "\ndata: "+string(raw)+"\n\n")
-				_, _ = io.WriteString(w, "data: [DONE]\n\n")
-				if flusher != nil {
-					flusher.Flush()
-				}
+				writeChunk("\ndata: " + string(raw) + "\n\n")
+				writeChunk("data: [DONE]\n\n")
+				flush()
 				sawDone = true
 				sawError = true
 				stopKeepaliveTicker()
-				return usage, true, false
+				return usage, true, false, false
 			}
 			// Send keepalive comment
-			_, _ = io.WriteString(w, ": keepalive\n\n")
-			if flusher != nil {
-				flusher.Flush()
-			}
+			flushPending()
+			writeChunk(": keepalive\n\n")
+			flush()
 		}
 	}
 }
