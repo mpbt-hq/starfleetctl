@@ -19,6 +19,7 @@ type RetryPolicy struct {
 	BaseDelay   time.Duration
 	MaxDelay    time.Duration
 	MaxBufferedEvents int
+	OnRetry           func(attempt int, providerErr ProviderError)
 }
 
 // RetryMiddleware retries normalized transient provider failures. Invocation
@@ -60,6 +61,9 @@ func (b *retryBackend) Models(ctx context.Context) (ModelCatalog, error) {
 		if err := waitRetry(ctx, retryDelay(b.policy, attempt, providerErr)); err != nil {
 			return ModelCatalog{}, err
 		}
+		if b.policy.OnRetry != nil {
+			b.policy.OnRetry(attempt, providerErr)
+		}
 	}
 }
 
@@ -78,6 +82,9 @@ func (b *retryBackend) Invoke(ctx context.Context, inv Invocation) (BackendRespo
 		}
 		if err := waitRetry(ctx, retryDelay(b.policy, attempt, providerErr)); err != nil {
 			return BackendResponse{}, err
+		}
+		if b.policy.OnRetry != nil {
+			b.policy.OnRetry(attempt, providerErr)
 		}
 	}
 }
@@ -113,6 +120,9 @@ func (b *retryBackend) openStream(ctx context.Context, inv Invocation, maxAttemp
 		}
 		if err := waitRetry(ctx, retryDelay(b.policy, attempt, providerErr)); err != nil {
 			return nil, attempt, err
+		}
+		if b.policy.OnRetry != nil {
+			b.policy.OnRetry(attempt, providerErr)
 		}
 	}
 }
@@ -355,6 +365,9 @@ func (s *retryingEventStream) retry(failure ProviderError) (error, *ProviderErro
 		}
 		if !s.commitState.CompareAndSwap(streamRetryStateRetrying, streamRetryStateAttemptStarted) {
 			return nil, &lastProviderErr
+		}
+		if s.policy.OnRetry != nil {
+			s.policy.OnRetry(s.attempts, lastProviderErr)
 		}
 		s.attempts++
 		stream, err := s.backend.Stream(s.ctx, s.invocation)
