@@ -224,7 +224,8 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 		switch typed := event.(type) {
 		case StreamStarted, StreamNotice, StreamUsageUpdate:
 			if s.committed.Load() {
-				return event, nil
+				s.queuePreContent(event, false)
+				continue
 			}
 			if len(s.preContent) >= s.maxBufferedEvents {
 				s.committed.Store(true)
@@ -236,12 +237,14 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 			}
 		case StreamContentDelta, StreamToolCallDelta:
 			if s.committed.Load() {
+				if len(s.preContent) > 0 {
+					s.queuePreContent(event, false)
+					continue
+				}
 				return event, nil
 			}
 			s.committed.Store(true)
-			s.pending = append(s.pending, s.preContent...)
-			s.preContent = nil
-			s.pending = append(s.pending, event)
+			s.queuePreContent(event, false)
 		case StreamFailed:
 			if !s.committed.Load() && s.invocation.ReplaySafe && typed.Error.Retryable && s.attempts < s.maxAttempts {
 				retryErr, providerErr := s.retry(typed.Error)
@@ -257,23 +260,30 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 				return nil, retryErr
 			}
 			s.terminal = true
-			s.pending = append(s.pending, s.preContent...)
-			s.preContent = nil
-			s.pending = append(s.pending, event)
+			s.queuePreContent(event, true)
 		case StreamCompleted:
 			s.terminal = true
-			s.pending = append(s.pending, s.preContent...)
-			s.preContent = nil
-			s.pending = append(s.pending, event)
+			s.queuePreContent(event, true)
 		default:
 			if s.committed.Load() {
+				if len(s.preContent) > 0 {
+					s.queuePreContent(event, false)
+					continue
+				}
 				return event, nil
 			}
 			s.committed.Store(true)
-			s.pending = append(s.pending, s.preContent...)
-			s.preContent = nil
-			s.pending = append(s.pending, event)
+			s.queuePreContent(event, false)
 		}
+	}
+}
+
+func (s *retryingEventStream) queuePreContent(event StreamEvent, terminal bool) {
+	s.pending = append(s.pending, s.preContent...)
+	s.preContent = nil
+	s.pending = append(s.pending, event)
+	if terminal {
+		s.terminal = true
 	}
 }
 
