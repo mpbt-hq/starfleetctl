@@ -117,6 +117,9 @@ func (b *OpenAIBackend) applyOpenCodeZenHeaders(req *http.Request, inv Invocatio
 	if session == "" {
 		session = get(InvocationMetadataOpenCodeSession)
 	}
+	if session == "" {
+		session = get(InvocationMetadataClientSessionID)
+	}
 	if session != "" {
 		req.Header.Set("x-opencode-session", session)
 		req.Header.Set("x-opencode-session-id", session)
