@@ -208,6 +208,9 @@ OpenCode correlation is adapter-owned:
 - New-turn delivery passes a deterministic `msg_...` `messageID` to
   `session.promptAsync`. Retrying the same event batch in the same session
   reuses that ID.
+
+OpenCode client calls on the Comms delivery path are bounded to 15 seconds by
+default (configurable with `STARFLEET_OPENCODE_REQUEST_TIMEOUT_MS`, capped at 90 seconds). A timeout releases the event for the normal durable retry/backoff path. Because a timed-out `promptAsync` may still be accepted server-side, retries reuse the same deterministic message ID and must reconcile the correlated message before treating delivery as complete.
 - Current-turn delivery captures `output.message.id` and `sessionID` in the
   awaited `chat.message` hook, then consumes only the matching session's
   pending correlation in `experimental.chat.system.transform`.
