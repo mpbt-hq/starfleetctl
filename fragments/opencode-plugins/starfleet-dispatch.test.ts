@@ -16,7 +16,7 @@ import { classifyAssistantUpdate, classifyRecoveredTurn, completeEventBatch, cre
 // ============================================================================
 
 describe('bounded OpenCode requests', () => {
-  test('times out a stalled request and preserves its late settlement as harmless', async () => {
+  test('times out a stalled request and clears the deadline after success', async () => {
     await assert.rejects(withTimeout(new Promise(() => {}), 5, 'promptAsync'), /promptAsync timed out after 5ms/)
     assert.equal(await withTimeout(Promise.resolve('ok'), 50, 'session.status'), 'ok')
   })
