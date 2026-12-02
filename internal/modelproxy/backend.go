@@ -184,10 +184,11 @@ type EventStream interface {
 	Close() error
 }
 
-// StreamEvent is a closed set of normalized stream events. The unexported
-// marker prevents adapters from introducing transport-specific event types.
+// StreamEvent is a normalized provider event. Backend implementations in
+// other packages can implement the marker, but should emit the event shapes
+// defined here rather than leaking provider wire-format types.
 type StreamEvent interface {
-	isStreamEvent()
+	IsStreamEvent()
 }
 
 // StreamStarted carries response identity before output deltas, when known.
@@ -197,7 +198,7 @@ type StreamStarted struct {
 	Metadata map[string]string
 }
 
-func (StreamStarted) isStreamEvent() {}
+func (StreamStarted) IsStreamEvent() {}
 
 // StreamContentDelta carries incremental content of any supported modality.
 type StreamContentDelta struct {
@@ -205,7 +206,7 @@ type StreamContentDelta struct {
 	Part  ResponsePart
 }
 
-func (StreamContentDelta) isStreamEvent() {}
+func (StreamContentDelta) IsStreamEvent() {}
 
 // StreamToolCallDelta carries an incremental tool-call update.
 type StreamToolCallDelta struct {
@@ -215,14 +216,14 @@ type StreamToolCallDelta struct {
 	ArgumentsDelta  string
 }
 
-func (StreamToolCallDelta) isStreamEvent() {}
+func (StreamToolCallDelta) IsStreamEvent() {}
 
 // StreamUsageUpdate carries updated cumulative usage information.
 type StreamUsageUpdate struct {
 	Usage TokenUsage
 }
 
-func (StreamUsageUpdate) isStreamEvent() {}
+func (StreamUsageUpdate) IsStreamEvent() {}
 
 // StreamNotice reports a nonterminal provider condition. It does not complete
 // the stream and must not be interpreted as permission to retry automatically.
@@ -230,14 +231,14 @@ type StreamNotice struct {
 	Error ProviderError
 }
 
-func (StreamNotice) isStreamEvent() {}
+func (StreamNotice) IsStreamEvent() {}
 
 // StreamFailed is the terminal provider-declared failure event.
 type StreamFailed struct {
 	Error ProviderError
 }
 
-func (StreamFailed) isStreamEvent() {}
+func (StreamFailed) IsStreamEvent() {}
 
 // StreamCompleted is the terminal successful completion event.
 type StreamCompleted struct {
@@ -245,13 +246,17 @@ type StreamCompleted struct {
 	Usage        TokenUsage
 }
 
-func (StreamCompleted) isStreamEvent() {}
+func (StreamCompleted) IsStreamEvent() {}
 
 // IsProviderError reports whether err is or wraps a normalized ProviderError.
 func IsProviderError(err error) (ProviderError, bool) {
 	var providerErr ProviderError
 	if errors.As(err, &providerErr) {
 		return providerErr, true
+	}
+	var providerErrPointer *ProviderError
+	if errors.As(err, &providerErrPointer) && providerErrPointer != nil {
+		return *providerErrPointer, true
 	}
 	return ProviderError{}, false
 }

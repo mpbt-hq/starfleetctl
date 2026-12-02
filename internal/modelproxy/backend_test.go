@@ -76,6 +76,11 @@ func TestProviderErrorUnwrap(t *testing.T) {
 	if !ok || got.Kind != ProviderErrorUnavailable || !got.Retryable {
 		t.Fatalf("IsProviderError = (%+v, %v), want retryable unavailable error", got, ok)
 	}
+	pointerError := &ProviderError{Kind: ProviderErrorTimeout, Message: "deadline"}
+	got, ok = IsProviderError(pointerError)
+	if !ok || got.Kind != ProviderErrorTimeout {
+		t.Fatalf("IsProviderError(pointer) = (%+v, %v), want timeout error", got, ok)
+	}
 }
 
 func TestStreamFailureIsAStreamEvent(t *testing.T) {
