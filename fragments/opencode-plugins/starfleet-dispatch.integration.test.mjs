@@ -108,6 +108,7 @@ process.stdin.on('end', () => {
     'STARFLEET_TARGET',
     'STARFLEET_TEST_STATE',
     'STARFLEET_TEST_CALLS',
+    'STARFLEET_OPENCODE_REQUEST_TIMEOUT_MS',
   ]
   const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]))
   const previousCwd = process.cwd()
@@ -119,6 +120,8 @@ process.stdin.on('end', () => {
     { ok: true },
     new Error('promptAsync rejected transiently'),
     { ok: true },
+    new Promise(() => {}),
+    { ok: true },
   ]
 
   try {
@@ -128,6 +131,7 @@ process.stdin.on('end', () => {
     process.env.STARFLEET_TARGET = 'Enterprise'
     process.env.STARFLEET_TEST_STATE = statePath
     process.env.STARFLEET_TEST_CALLS = callsPath
+    process.env.STARFLEET_OPENCODE_REQUEST_TIMEOUT_MS = '50'
     process.chdir(root)
 
     // Capture plugin timers instead of leaving real background pollers running.
@@ -355,6 +359,43 @@ process.stdin.on('end', () => {
     assert.ok(runtimeCalls().some((call) =>
       call.runtime === 'idle' && call.health === 'healthy' && call.session_id === 'ses-integration',
     ), 'only correlated assistant completion returns runtime to idle/healthy')
+
+    // A hung promptAsync must not hold pollRunning or the event lease forever.
+    updateState({ pollError: false, events: [makeEvent('evt-prompt-timeout')] })
+    await poll()
+    assert.equal(promptCalls.length, 4)
+    const timedOutMessageID = promptCalls[3].body.messageID
+    const timeoutCalls = readCalls(callsPath)
+    assert.ok(timeoutCalls.some((call) =>
+      call.cmd === 'events.transition' && call.id === 'evt-prompt-timeout' && call.lifecycle_state === 'failed' && /timed out/.test(call.lifecycle_error),
+    ), 'a stalled promptAsync is recorded as retryable failure')
+    assert.ok(timeoutCalls.some((call) =>
+      call.cmd === 'events.release' && call.ids?.includes('evt-prompt-timeout'),
+    ), 'a stalled promptAsync releases its lease')
+
+    // Retrying the same event reuses the same OpenCode message ID, so a late
+    // server-side acceptance cannot create a duplicate user turn.
+    updateState({ pollError: false, events: [makeEvent('evt-prompt-timeout')] })
+    await poll()
+    assert.equal(promptCalls.length, 5)
+    assert.equal(promptCalls[4].body.messageID, timedOutMessageID)
+    await hooks.event({
+      event: {
+        type: 'message.updated',
+        properties: {
+          info: {
+            role: 'assistant',
+            sessionID: 'ses-integration',
+            parentID: timedOutMessageID,
+            time: { completed: Date.now() + 7000 },
+          },
+        },
+      },
+    })
+    assert.ok(readCalls(callsPath).some((call) =>
+      call.cmd === 'events.transition' && call.id === 'evt-prompt-timeout' && call.lifecycle_state === 'completed',
+    ), 'retry can complete after the timed-out submission')
+
     for (const dimension of ['runtime', 'health']) {
       const observations = runtimeCalls().filter((call) => call[dimension])
       const timestamps = observations.map((call) => Date.parse(call.observed_at))
