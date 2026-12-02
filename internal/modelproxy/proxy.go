@@ -739,8 +739,8 @@ func fetchModelInfo(prov Provider) ([]ModelInfo, error) {
 	for _, model := range catalog.Models {
 		info := ModelInfo{
 			ID: model.ID, Object: model.Metadata["object"], OwnedBy: model.Metadata["owned_by"],
-			Label: model.DisplayName, Context: model.ContextLimit, Output: model.OutputLimit,
-			Caps: append([]string(nil), model.Capabilities...),
+			Label: model.DisplayName, Context: model.ContextLimit, ContextWindow: model.ContextLimit,
+			Output: model.OutputLimit, Caps: append([]string(nil), model.Capabilities...),
 		}
 		if created := model.Metadata["created"]; created != "" {
 			info.Created, _ = strconv.ParseInt(created, 10, 64)
