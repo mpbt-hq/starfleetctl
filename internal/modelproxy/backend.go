@@ -57,6 +57,7 @@ const (
 	InvocationMetadataOpenCodeClient     = "opencode.client"
 	InvocationMetadataOpenCodeProject    = "opencode.project"
 	InvocationMetadataOpenCodeRequest    = "opencode.request"
+	InvocationMetadataClientSessionID    = "client.session_id"
 )
 
 // Invocation is the normalized input to a model backend. ReplaySafe must be
