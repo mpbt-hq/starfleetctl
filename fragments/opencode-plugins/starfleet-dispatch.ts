@@ -6,7 +6,10 @@
 // .opencode/plugins/starfleet-dispatch.ts. Edit this fragment, never the
 // deployed copy under .opencode/plugins.
 
-const PLUGIN_VERSION = '2.5.21'
+const PLUGIN_VERSION = '2.5.22'
+const OPEN_CODE_REQUEST_TIMEOUT_MS = Number(process.env.STARFLEET_OPENCODE_REQUEST_TIMEOUT_MS) > 0
+  ? Math.min(90000, Number(process.env.STARFLEET_OPENCODE_REQUEST_TIMEOUT_MS))
+  : 15000
 
 // Plugin→opencode app-logging switch (writes into opencode.log via
 // client.app.log). The per-poll diagnostics (retry-status dumps, inbox
@@ -15,7 +18,7 @@ const PLUGIN_VERSION = '2.5.21'
 const APP_LOG_ENABLED = false
 
 import { execSync } from 'node:child_process'
-import { classifyAssistantUpdate, classifyRecoveredTurn, completeEventBatch, createTurnCorrelationQueue, deterministicMessageID, resolveLifecycleSessionID } from './event-lifecycle.mjs'
+import { classifyAssistantUpdate, classifyRecoveredTurn, completeEventBatch, createTurnCorrelationQueue, deterministicMessageID, resolveLifecycleSessionID, withTimeout } from './event-lifecycle.mjs'
 import { resolveLatestShipSession, selectSessionStatusEntry } from './session-resolution.mjs'
 import { normalizeInboxResponse } from './inbox-response.mjs'
 import { legacyInboxToEvents, preparePromptEvents } from './prompt-preparation.mjs'
@@ -281,7 +284,7 @@ export const plugin = async ({ client, $ }: any) => {
     if (now - (lastReconcileAt.get(messageID) || 0) < 10000) return 'active'
     lastReconcileAt.set(messageID, now)
     try {
-      const response = await client.session.messages({ path: { id: sessionID } })
+      const response = await withTimeout(client.session.messages({ path: { id: sessionID } }), OPEN_CODE_REQUEST_TIMEOUT_MS, 'session.messages')
       const body = response?.body ?? response
       const messages = Array.isArray(body) ? body : Array.isArray(body?.data) ? body.data : []
       const assistant = messages.map((entry: any) => entry?.info ?? entry)
@@ -290,7 +293,7 @@ export const plugin = async ({ client, $ }: any) => {
       // A restart may leave a submitted user message without an active request.
       // Busy is positive turn-start evidence; idle only triggers retry and never
       // completion. The deterministic message ID makes that retry idempotent.
-      const statusResponse = await client.session.status()
+      const statusResponse = await withTimeout(client.session.status(), OPEN_CODE_REQUEST_TIMEOUT_MS, 'session.status')
       const statusBody = statusResponse?.body ?? statusResponse
       const statusData = statusBody?.data ?? statusBody
       const sessionStatus = statusData?.[sessionID]
@@ -940,7 +943,7 @@ const logPollTimer = setInterval(async () => {
     if (currentSessionID) return currentSessionID
     const ship = aid()
     try {
-      const response = await client.session.list({ query: { directory: ROOT } })
+      const response = await withTimeout(client.session.list({ query: { directory: ROOT } }), OPEN_CODE_REQUEST_TIMEOUT_MS, 'session.list')
       const recoveredSessionID = resolveLatestShipSession(response, ship, ROOT)
       if (recoveredSessionID) {
         currentSessionID = recoveredSessionID
@@ -1159,10 +1162,10 @@ const logPollTimer = setInterval(async () => {
         tickLog(`handoff-prompt ${formatRuntimeIdentity(RUNTIME_IDENTITY)} ship=${aid()} sid=${sessionID} message=${currentMessageID} ids=[${prepared.eventIds.join(',')}] calling=promptAsync`)
         syntheticMessageIDs.add(currentMessageID)
         try {
-          const res = await client.session.promptAsync({
+          const res = await withTimeout(client.session.promptAsync({
             path: { id: sessionID },
             body: { messageID: currentMessageID, parts: [{ type: 'text', synthetic: true, text: prepared.parts.join('') }] },
-          })
+          }), OPEN_CODE_REQUEST_TIMEOUT_MS, 'session.promptAsync')
           const resErr = res && (res as any).error
           if (!resErr) {
             let accepted = true
