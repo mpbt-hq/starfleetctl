@@ -378,7 +378,7 @@ func TestOpenCodeZenBackendAppliesGateToStreaming(t *testing.T) {
 			t.Errorf("stream Zen tool gate body = %#v", body)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "data: [DONE]\\n\\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	defer server.Close()
 	backend, err := NewOpenCodeZenBackend(OpenAIBackendConfig{BaseURL: server.URL + "/v1"})
