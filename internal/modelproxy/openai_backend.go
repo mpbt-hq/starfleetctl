@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -358,6 +359,21 @@ func (c openAIToolCall) MarshalJSON() ([]byte, error) {
 	return mergeOpenAIExtensionObject(body, c.Extensions)
 }
 
+func (c *openAIToolCall) UnmarshalJSON(data []byte) error {
+	type plain openAIToolCall
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	extensions, err := decodeOpenAIExtensions(data, "id", "type", "index", "function")
+	if err != nil {
+		return err
+	}
+	*c = openAIToolCall(decoded)
+	c.Extensions = extensions
+	return nil
+}
+
 type openAIFunctionCall struct {
 	Name      string `json:"name,omitempty"`
 	Arguments string `json:"arguments,omitempty"`
@@ -516,39 +532,98 @@ func (b *OpenAIBackend) Invoke(ctx context.Context, inv Invocation) (BackendResp
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return BackendResponse{}, readProviderHTTPError(resp)
 	}
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if err != nil {
+		return BackendResponse{}, ProviderError{Kind: ProviderErrorProtocol, Message: "read chat completion", Cause: err}
+	}
 	var result openAIChatResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&result); err != nil {
+	if err := json.Unmarshal(responseBody, &result); err != nil {
 		return BackendResponse{}, ProviderError{Kind: ProviderErrorProtocol, Message: "decode chat completion", Cause: err}
 	}
-	out := BackendResponse{ID: result.ID, Model: result.Model, Usage: normalizeOpenAIUsage(result.Usage)}
-	if len(result.Choices) > 0 {
-		choice := result.Choices[0]
-		out.FinishReason = choice.FinishReason
-		parts, err := decodeOpenAIContent(choice.Message.Content)
+	extensions, err := decodeOpenAIExtensions(responseBody, "id", "model", "created", "object", "system_fingerprint", "service_tier", "choices", "usage")
+	if err != nil {
+		return BackendResponse{}, ProviderError{Kind: ProviderErrorProtocol, Message: "decode chat completion extensions", Cause: err}
+	}
+	out := BackendResponse{
+		ID: result.ID, Model: result.Model, Created: result.Created, Object: result.Object,
+		SystemFingerprint: result.SystemFingerprint, ServiceTier: result.ServiceTier,
+		Usage: normalizeOpenAIUsage(result.Usage), Extensions: extensions,
+	}
+	out.Metadata = make(map[string]string)
+	if result.SystemFingerprint != "" {
+		out.Metadata["system_fingerprint"] = result.SystemFingerprint
+	}
+	if result.ServiceTier != "" {
+		out.Metadata["service_tier"] = result.ServiceTier
+	}
+	for _, rawChoice := range result.Choices {
+		var choice openAIChatChoice
+		if err := json.Unmarshal(rawChoice, &choice); err != nil {
+			return BackendResponse{}, ProviderError{Kind: ProviderErrorProtocol, Message: "decode completion choice", Cause: err}
+		}
+		choiceExtensions, err := decodeOpenAIExtensions(rawChoice, "index", "finish_reason", "message", "logprobs")
+		if err != nil {
+			return BackendResponse{}, ProviderError{Kind: ProviderErrorProtocol, Message: "decode completion choice extensions", Cause: err}
+		}
+		var message openAIResponseMessage
+		if len(choice.Message) > 0 && !bytes.Equal(choice.Message, []byte("null")) {
+			if err := json.Unmarshal(choice.Message, &message); err != nil {
+				return BackendResponse{}, ProviderError{Kind: ProviderErrorProtocol, Message: "decode completion message", Cause: err}
+			}
+		}
+		messageExtensions, err := decodeOpenAIExtensions(choice.Message, "content", "tool_calls", "refusal")
+		if err != nil {
+			return BackendResponse{}, ProviderError{Kind: ProviderErrorProtocol, Message: "decode completion message extensions", Cause: err}
+		}
+		parts, err := decodeOpenAIContent(message.Content)
 		if err != nil {
 			return BackendResponse{}, err
 		}
-		out.Parts = append(out.Parts, parts...)
-		for _, call := range choice.Message.ToolCalls {
-			out.Parts = append(out.Parts, ResponsePart{Kind: PartToolCall, ToolCall: &ToolCall{
+		for _, call := range message.ToolCalls {
+			parts = append(parts, ResponsePart{Kind: PartToolCall, ToolCall: &ToolCall{
 				ID: call.ID, Name: call.Function.Name, Arguments: call.Function.Arguments,
+				Extensions: call.Extensions,
 			}})
 		}
+		logprobs, err := decodeOpenAIValue(choice.Logprobs)
+		if err != nil {
+			return BackendResponse{}, ProviderError{Kind: ProviderErrorProtocol, Message: "decode completion logprobs", Cause: err}
+		}
+		out.Choices = append(out.Choices, BackendChoice{
+			Index: choice.Index, Parts: parts, FinishReason: choice.FinishReason,
+			Refusal: message.Refusal, Logprobs: logprobs,
+			Extensions: choiceExtensions, MessageExtensions: messageExtensions,
+		})
+	}
+	if len(out.Choices) > 0 {
+		out.Parts = append(out.Parts, out.Choices[0].Parts...)
+		out.FinishReason = out.Choices[0].FinishReason
 	}
 	return out, nil
 }
 
 type openAIChatResponse struct {
-	ID      string `json:"id"`
-	Model   string `json:"model"`
-	Choices []struct {
-		FinishReason string `json:"finish_reason"`
-		Message      struct {
-			Content   json.RawMessage `json:"content"`
-			ToolCalls []openAIToolCall `json:"tool_calls"`
-		} `json:"message"`
-	} `json:"choices"`
-	Usage openAIUsage `json:"usage"`
+	ID                string            `json:"id"`
+	Model             string            `json:"model"`
+	Created           int64             `json:"created"`
+	Object            string            `json:"object"`
+	SystemFingerprint string            `json:"system_fingerprint"`
+	ServiceTier       string            `json:"service_tier"`
+	Choices           []json.RawMessage `json:"choices"`
+	Usage             openAIUsage       `json:"usage"`
+}
+
+type openAIChatChoice struct {
+	Index        int             `json:"index"`
+	FinishReason string          `json:"finish_reason"`
+	Message      json.RawMessage `json:"message"`
+	Logprobs     json.RawMessage `json:"logprobs"`
+}
+
+type openAIResponseMessage struct {
+	Content   json.RawMessage  `json:"content"`
+	ToolCalls []openAIToolCall `json:"tool_calls"`
+	Refusal   string           `json:"refusal"`
 }
 
 type openAIUsage struct {
@@ -565,6 +640,38 @@ func normalizeOpenAIUsage(usage openAIUsage) TokenUsage {
 	return TokenUsage{InputTokens: usage.PromptTokens, OutputTokens: usage.CompletionTokens, TotalTokens: total}
 }
 
+func decodeOpenAIExtensions(raw []byte, knownFields ...string) (ExtensionBag, error) {
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var fields map[string]any
+	if err := decoder.Decode(&fields); err != nil {
+		return nil, err
+	}
+	for _, key := range knownFields {
+		delete(fields, key)
+	}
+	if len(fields) == 0 {
+		return nil, nil
+	}
+	return ExtensionBag{ExtensionNamespaceOpenAICompatible: fields}, nil
+}
+
+func decodeOpenAIValue(raw json.RawMessage) (any, error) {
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	return value, nil
+}
+
 func decodeOpenAIContent(raw json.RawMessage) ([]ResponsePart, error) {
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return nil, nil
@@ -576,17 +683,65 @@ func decodeOpenAIContent(raw json.RawMessage) ([]ResponsePart, error) {
 		}
 		return []ResponsePart{{Kind: PartText, Text: text}}, nil
 	}
-	var parts []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if err := json.Unmarshal(raw, &parts); err != nil {
+	var rawParts []json.RawMessage
+	if err := json.Unmarshal(raw, &rawParts); err != nil {
 		return nil, ProviderError{Kind: ProviderErrorProtocol, Message: "decode completion content", Cause: err}
 	}
-	out := make([]ResponsePart, 0, len(parts))
-	for _, part := range parts {
-		if part.Type == "text" {
-			out = append(out, ResponsePart{Kind: PartText, Text: part.Text})
+	out := make([]ResponsePart, 0, len(rawParts))
+	for _, rawPart := range rawParts {
+		var part struct {
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Refusal  string `json:"refusal"`
+			ImageURL *struct {
+				URL string `json:"url"`
+			} `json:"image_url"`
+			VideoURL *struct {
+				URL string `json:"url"`
+			} `json:"video_url"`
+			File *struct {
+				FileID   string `json:"file_id"`
+				FileData string `json:"file_data"`
+				Filename string `json:"filename"`
+			} `json:"file"`
+		}
+		if err := json.Unmarshal(rawPart, &part); err != nil {
+			return nil, ProviderError{Kind: ProviderErrorProtocol, Message: "decode completion content part", Cause: err}
+		}
+		extensions, err := decodeOpenAIExtensions(rawPart, "type", "text", "refusal")
+		if err != nil {
+			return nil, ProviderError{Kind: ProviderErrorProtocol, Message: "decode completion content-part extensions", Cause: err}
+		}
+		switch part.Type {
+		case "text":
+			out = append(out, ResponsePart{Kind: PartText, Text: part.Text, Extensions: extensions})
+		case "refusal":
+			out = append(out, ResponsePart{Kind: PartText, Text: part.Refusal, Extensions: extensions})
+		case "image_url":
+			responsePart := ResponsePart{Kind: PartImage, Extensions: extensions}
+			if part.ImageURL != nil {
+				responsePart.URI = part.ImageURL.URL
+			}
+			out = append(out, responsePart)
+		case "video_url":
+			responsePart := ResponsePart{Kind: PartVideo, Extensions: extensions}
+			if part.VideoURL != nil {
+				responsePart.URI = part.VideoURL.URL
+			}
+			out = append(out, responsePart)
+		case "file":
+			responsePart := ResponsePart{Kind: PartFile, Extensions: extensions}
+			if part.File != nil {
+				responsePart.URI = part.File.FileID
+				if responsePart.URI == "" {
+					responsePart.URI = part.File.FileData
+				}
+			}
+			out = append(out, responsePart)
+		case "audio", "input_audio":
+			out = append(out, ResponsePart{Kind: PartAudio, Extensions: extensions})
+		default:
+			out = append(out, ResponsePart{Kind: PartKind(part.Type), Extensions: extensions})
 		}
 	}
 	return out, nil
@@ -722,16 +877,43 @@ func newSSEScanner(reader io.Reader) *bufio.Scanner {
 	return scanner
 }
 
+func mergeOpenAIExtensionBags(destination, source ExtensionBag) ExtensionBag {
+	if len(source) == 0 {
+		return destination
+	}
+	if destination == nil {
+		destination = make(ExtensionBag)
+	}
+	for namespace, values := range source {
+		if destination[namespace] == nil {
+			destination[namespace] = make(map[string]any)
+		}
+		for key, value := range values {
+			destination[namespace][key] = value
+		}
+	}
+	return destination
+}
+
+type openAISSEFrame struct {
+	Data     string
+	Metadata StreamFrameMetadata
+}
+
 type openAIEventStream struct {
-	body         io.ReadCloser
-	scanner      *bufio.Scanner
-	ctx          context.Context
-	pending      []StreamEvent
-	terminal     bool
-	started      bool
-	finishReason string
-	usage        TokenUsage
-	closeOnce    sync.Once
+	body             io.ReadCloser
+	scanner          *bufio.Scanner
+	ctx              context.Context
+	pending          []StreamEvent
+	terminal         bool
+	started          bool
+	finishReasons    map[int]string
+	finishExtensions map[int]ExtensionBag
+	extensions       ExtensionBag
+	usage            TokenUsage
+	lastEventID      string
+	lastRetry        string
+	closeOnce        sync.Once
 }
 
 func (s *openAIEventStream) Close() error {
@@ -750,7 +932,7 @@ func (s *openAIEventStream) Recv() (StreamEvent, error) {
 		if s.terminal {
 			return nil, io.EOF
 		}
-		data, err := s.nextFrame()
+		frame, err := s.nextFrame()
 		if err != nil {
 			if s.ctx.Err() != nil {
 				return nil, s.ctx.Err()
@@ -759,108 +941,242 @@ func (s *openAIEventStream) Recv() (StreamEvent, error) {
 			if errors.Is(err, io.EOF) {
 				return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "stream ended before [DONE]"}}, nil
 			}
-			return StreamFailed{Error: ProviderError{Kind: ProviderErrorUnavailable, Message: "read provider stream", Retryable: true, Cause: err}}, nil
+			return StreamFailed{Error: ProviderError{Kind: ProviderErrorUnavailable, Message: "read provider stream", Retryable: true, Cause: err}, Frame: frame.Metadata}, nil
 		}
-		if data == "[DONE]" {
+		if frame.Data == "" {
+			continue
+		}
+		if frame.Data == "[DONE]" {
 			s.terminal = true
-			return StreamCompleted{FinishReason: s.finishReason, Usage: s.usage}, nil
+			choices := s.completedChoices()
+			finishReason := ""
+			if len(choices) > 0 {
+				finishReason = choices[0].FinishReason
+			}
+			return StreamCompleted{
+				FinishReason: finishReason, Usage: s.usage,
+				Choices: choices, Extensions: s.extensions, Frame: frame.Metadata,
+			}, nil
 		}
-		if event, ok := s.decodeFrame(data); ok {
+		if event, ok := s.decodeFrame(frame); ok {
 			return event, nil
 		}
 	}
 }
 
-func (s *openAIEventStream) nextFrame() (string, error) {
+func (s *openAIEventStream) completedChoices() []StreamChoiceCompletion {
+	indices := make([]int, 0, len(s.finishReasons))
+	for index := range s.finishReasons {
+		indices = append(indices, index)
+	}
+	sort.Ints(indices)
+	choices := make([]StreamChoiceCompletion, 0, len(indices))
+	for _, index := range indices {
+		choices = append(choices, StreamChoiceCompletion{
+			Index: index, FinishReason: s.finishReasons[index],
+			Extensions: s.finishExtensions[index],
+		})
+	}
+	return choices
+}
+
+func (s *openAIEventStream) nextFrame() (openAISSEFrame, error) {
+	var frame openAISSEFrame
 	var data []string
 	for s.scanner.Scan() {
 		line := strings.TrimSuffix(s.scanner.Text(), "\r")
 		if line == "" {
 			if len(data) > 0 {
-				return strings.Join(data, "\n"), nil
+				frame.Data = strings.Join(data, "\n")
+				frame.Metadata.ID = s.lastEventID
+				frame.Metadata.Retry = s.lastRetry
+				return frame, nil
+			}
+			if frame.Metadata.Event != "" {
+				frame.Metadata.ID = s.lastEventID
+				frame.Metadata.Retry = s.lastRetry
+				return frame, nil
 			}
 			continue
 		}
 		if strings.HasPrefix(line, ":") {
 			continue
 		}
-		if strings.HasPrefix(line, "data:") {
-			value := strings.TrimPrefix(line, "data:")
-			data = append(data, strings.TrimPrefix(value, " "))
+		field, value, hasValue := strings.Cut(line, ":")
+		if hasValue {
+			value = strings.TrimPrefix(value, " ")
+		}
+		switch field {
+		case "data":
+			data = append(data, value)
+		case "event":
+			frame.Metadata.Event = value
+		case "id":
+			if !strings.ContainsRune(value, '\x00') {
+				s.lastEventID = value
+			}
+		case "retry":
+			valid := value != ""
+			for _, char := range value {
+				if char < '0' || char > '9' {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				s.lastRetry = value
+			}
 		}
 	}
 	if err := s.scanner.Err(); err != nil {
-		return "", err
+		return frame, err
 	}
 	if len(data) > 0 {
-		return strings.Join(data, "\n"), nil
+		frame.Data = strings.Join(data, "\n")
+		frame.Metadata.ID = s.lastEventID
+		frame.Metadata.Retry = s.lastRetry
+		return frame, nil
 	}
-	return "", io.EOF
+	return frame, io.EOF
 }
 
-func (s *openAIEventStream) decodeFrame(data string) (StreamEvent, bool) {
+func (s *openAIEventStream) decodeFrame(frame openAISSEFrame) (StreamEvent, bool) {
 	var chunk struct {
-		ID    string `json:"id"`
-		Model string `json:"model"`
-		Error *struct {
+		ID                string            `json:"id"`
+		Model             string            `json:"model"`
+		Created           int64             `json:"created"`
+		Object            string            `json:"object"`
+		SystemFingerprint string            `json:"system_fingerprint"`
+		ServiceTier       string            `json:"service_tier"`
+		Error             *struct {
 			Message string `json:"message"`
 			Type    string `json:"type"`
 			Code    string `json:"code"`
 		} `json:"error"`
-		Choices []struct {
-			FinishReason *string `json:"finish_reason"`
-			Delta        struct {
-				Content   json.RawMessage `json:"content"`
-				ToolCalls []struct {
-					Index    int    `json:"index"`
-					ID       string `json:"id"`
-					Function struct {
-						Name      string `json:"name"`
-						Arguments string `json:"arguments"`
-					} `json:"function"`
-				} `json:"tool_calls"`
-			} `json:"delta"`
-		} `json:"choices"`
-		Usage *openAIUsage `json:"usage"`
+		Choices []json.RawMessage `json:"choices"`
+		Usage   *openAIUsage      `json:"usage"`
 	}
-	if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+	if err := json.Unmarshal([]byte(frame.Data), &chunk); err != nil {
 		s.pending = nil
 		s.terminal = true
-		return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream event", Cause: err}}, true
+		return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream event", Cause: err}, Frame: frame.Metadata}, true
 	}
+	chunkExtensions, err := decodeOpenAIExtensions([]byte(frame.Data), "id", "model", "created", "object", "system_fingerprint", "service_tier", "error", "choices", "usage")
+	if err != nil {
+		s.pending = nil
+		s.terminal = true
+		return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream extensions", Cause: err}, Frame: frame.Metadata}, true
+	}
+	s.extensions = mergeOpenAIExtensionBags(s.extensions, chunkExtensions)
 	if chunk.Error != nil {
 		s.pending = nil
 		s.terminal = true
-		return StreamFailed{Error: normalizeOpenAIStreamError(chunk.Error.Message, chunk.Error.Type, chunk.Error.Code)}, true
+		return StreamFailed{Error: normalizeOpenAIStreamError(chunk.Error.Message, chunk.Error.Type, chunk.Error.Code), Frame: frame.Metadata}, true
 	}
-	if !s.started && (chunk.ID != "" || chunk.Model != "") {
+	if !s.started && (chunk.ID != "" || chunk.Model != "" || chunk.Created != 0 || chunk.Object != "" || chunk.SystemFingerprint != "" || chunk.ServiceTier != "" || len(chunkExtensions) > 0) {
 		s.started = true
-		s.pending = append(s.pending, StreamStarted{ID: chunk.ID, Model: chunk.Model})
-	}
-	for _, choice := range chunk.Choices {
-		if choice.FinishReason != nil {
-			s.finishReason = *choice.FinishReason
+		metadata := make(map[string]string)
+		if chunk.SystemFingerprint != "" {
+			metadata["system_fingerprint"] = chunk.SystemFingerprint
 		}
-		if len(choice.Delta.Content) > 0 && !bytes.Equal(choice.Delta.Content, []byte("null")) {
-			var text string
-			if err := json.Unmarshal(choice.Delta.Content, &text); err != nil {
+		if chunk.ServiceTier != "" {
+			metadata["service_tier"] = chunk.ServiceTier
+		}
+		s.pending = append(s.pending, StreamStarted{
+			ID: chunk.ID, Model: chunk.Model, Created: chunk.Created, Object: chunk.Object,
+			SystemFingerprint: chunk.SystemFingerprint, ServiceTier: chunk.ServiceTier,
+			Metadata: metadata, Extensions: chunkExtensions, Frame: frame.Metadata,
+		})
+	}
+	for _, rawChoice := range chunk.Choices {
+		var choice struct {
+			Index        int             `json:"index"`
+			FinishReason *string         `json:"finish_reason"`
+			Delta        json.RawMessage `json:"delta"`
+		}
+		if err := json.Unmarshal(rawChoice, &choice); err != nil {
+			s.pending = nil
+			s.terminal = true
+			return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream choice", Cause: err}, Frame: frame.Metadata}, true
+		}
+		choiceExtensions, err := decodeOpenAIExtensions(rawChoice, "index", "finish_reason", "delta")
+		if err != nil {
+			s.pending = nil
+			s.terminal = true
+			return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream choice extensions", Cause: err}, Frame: frame.Metadata}, true
+		}
+		if choice.FinishReason != nil {
+			if s.finishReasons == nil {
+				s.finishReasons = make(map[int]string)
+				s.finishExtensions = make(map[int]ExtensionBag)
+			}
+			s.finishReasons[choice.Index] = *choice.FinishReason
+			s.finishExtensions[choice.Index] = choiceExtensions
+		}
+		deltaExtensions, err := decodeOpenAIExtensions(choice.Delta, "content", "tool_calls")
+		if err != nil {
+			s.pending = nil
+			s.terminal = true
+			return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream delta extensions", Cause: err}, Frame: frame.Metadata}, true
+		}
+		eventExtensions := mergeOpenAIExtensionBags(nil, choiceExtensions)
+		eventExtensions = mergeOpenAIExtensionBags(eventExtensions, deltaExtensions)
+		var delta struct {
+			Content   json.RawMessage   `json:"content"`
+			ToolCalls []json.RawMessage `json:"tool_calls"`
+		}
+		if len(choice.Delta) > 0 && !bytes.Equal(choice.Delta, []byte("null")) {
+			if err := json.Unmarshal(choice.Delta, &delta); err != nil {
 				s.pending = nil
 				s.terminal = true
-				return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode streamed content delta", Cause: err}}, true
-			}
-			if text != "" {
-				s.pending = append(s.pending, StreamContentDelta{Part: ResponsePart{Kind: PartText, Text: text}})
+				return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream delta", Cause: err}, Frame: frame.Metadata}, true
 			}
 		}
-		for _, call := range choice.Delta.ToolCalls {
+		if len(delta.Content) > 0 && !bytes.Equal(delta.Content, []byte("null")) {
+			parts, err := decodeOpenAIContent(delta.Content)
+			if err != nil {
+				s.pending = nil
+				s.terminal = true
+				return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode streamed content delta", Cause: err}, Frame: frame.Metadata}, true
+			}
+			for _, part := range parts {
+				s.pending = append(s.pending, StreamContentDelta{
+					Index: choice.Index, Part: part, Extensions: eventExtensions, Frame: frame.Metadata,
+				})
+			}
+		}
+		for _, rawCall := range delta.ToolCalls {
+			var call struct {
+				Index    int    `json:"index"`
+				ID       string `json:"id"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			}
+			if err := json.Unmarshal(rawCall, &call); err != nil {
+				s.pending = nil
+				s.terminal = true
+				return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream tool-call delta", Cause: err}, Frame: frame.Metadata}, true
+			}
+			callExtensions, err := decodeOpenAIExtensions(rawCall, "index", "id", "function")
+			if err != nil {
+				s.pending = nil
+				s.terminal = true
+				return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream tool-call extensions", Cause: err}, Frame: frame.Metadata}, true
+			}
+			callEventExtensions := mergeOpenAIExtensionBags(nil, eventExtensions)
+			callEventExtensions = mergeOpenAIExtensionBags(callEventExtensions, callExtensions)
 			s.pending = append(s.pending, StreamToolCallDelta{
-				Index: call.Index, ID: call.ID, Name: call.Function.Name, ArgumentsDelta: call.Function.Arguments,
+				Index: call.Index, ChoiceIndex: choice.Index, ID: call.ID,
+				Name: call.Function.Name, ArgumentsDelta: call.Function.Arguments,
+				Extensions: callEventExtensions, Frame: frame.Metadata,
 			})
 		}
 	}
 	if chunk.Usage != nil {
 		s.usage = normalizeOpenAIUsage(*chunk.Usage)
-		s.pending = append(s.pending, StreamUsageUpdate{Usage: s.usage})
+		s.pending = append(s.pending, StreamUsageUpdate{Usage: s.usage, Extensions: chunkExtensions, Frame: frame.Metadata})
 	}
 	if len(s.pending) > 0 {
 		event := s.pending[0]
