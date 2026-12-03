@@ -21,9 +21,23 @@ func newProviderBackend(prov *Provider) (Backend, error) {
 		Client: newProviderHTTPClient(prov), UserAgent: prov.UserAgent,
 	}
 	if prov.Type == "opencode-zen" || strings.HasPrefix(prov.ID, "zen-") {
-		return NewOpenCodeZenBackend(cfg)
+		backend, err := NewOpenCodeZenBackend(cfg)
+		if err != nil {
+			return nil, err
+		}
+		if backend == nil {
+			return nil, errors.New("OpenCode Zen backend constructor returned nil")
+		}
+		return backend, nil
 	}
-	return NewOpenAIBackend(cfg)
+	backend, err := NewOpenAIBackend(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if backend == nil {
+		return nil, errors.New("OpenAI backend constructor returned nil")
+	}
+	return backend, nil
 }
 
 func newProviderHTTPClient(prov *Provider) *http.Client {
