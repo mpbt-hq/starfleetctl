@@ -97,7 +97,8 @@ const (
 	PartImage PartKind = "image"
 	PartAudio PartKind = "audio"
 	PartVideo PartKind = "video"
-	PartFile  PartKind = "file"
+	PartFile     PartKind = "file"
+	PartToolCall PartKind = "tool_call"
 )
 
 // ToolDefinition describes a callable tool independently of a provider's
