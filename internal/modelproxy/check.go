@@ -172,8 +172,11 @@ func RunCheck(root string, probe bool) (*CheckReport, error) {
 // runCheckWithConfig runs the check with an already-loaded config and the
 // capability probe governed by cfg.Health.CapabilityProbe.
 func runCheckWithConfig(cfg *Config, root string, probe bool) (*CheckReport, error) {
-	// Get unified model list from modelproxy (includes both proxied and direct providers)
-	modelInfos := ProxyModelInfos(root)
+	// Reuse the already-loaded config and one provider catalog snapshot for the
+	// advertised model list. Served-set verification below remains a fresh
+	// backend query so stale local-proxy cache entries are still detected.
+	catalog := cfg.LoadProviderCatalog()
+	modelInfos := cfg.ModelInfosFromCatalog(catalog)
 	if modelInfos == nil {
 		return &CheckReport{At: time.Now(), Probe: probe}, nil
 	}
@@ -191,7 +194,7 @@ func runCheckWithConfig(cfg *Config, root string, probe bool) (*CheckReport, err
 		if c, ok := cache[prov.ID]; ok {
 			return c.ids, c.err
 		}
-		ids, err := fetchModelsRetry(prov)
+		ids, err := fetchModelsRetryWithRegistry(prov, cfg.backendRegistryForUse())
 		cache[prov.ID] = &servedCache{ids: ids, err: err, done: true}
 		return ids, err
 	}
@@ -376,17 +379,37 @@ func RunHealthBackground(ctx context.Context, root string, cfg *Config) {
 	}
 }
 
-// fetchModelsRetry wraps fetchModels with the provider's transient-retry
-// policy so a saturated upstream doesn't masquerade as "no models served".
+// fetchModelsRetryWithRegistry queries the provider catalog through a shared
+// adapter and applies the provider's transient-retry policy, so a saturated
+// upstream doesn't masquerade as "no models served".
 func fetchModelsRetry(prov Provider) ([]string, error) {
+	return fetchModelsRetryWithRegistry(prov, NewBackendRegistry([]Provider{prov}))
+}
+
+func fetchModelsRetryWithRegistry(prov Provider, registry *BackendRegistry) ([]string, error) {
 	attempts := prov.MaxRetries + 1
 	if attempts < 1 {
 		attempts = 1
 	}
+	backend := registry.Get(prov.ID)
+	if backend == nil {
+		if err := registry.InitError(prov.ID); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("provider %s has no backend adapter", prov.ID)
+	}
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		ids, err := fetchModels(prov)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		infos, err := fetchModelInfoWithBackend(ctx, prov, backend)
+		cancel()
 		if err == nil {
+			ids := make([]string, 0, len(infos))
+			for _, info := range infos {
+				if info.ID != "" {
+					ids = append(ids, info.ID)
+				}
+			}
 			return ids, nil
 		}
 		lastErr = err

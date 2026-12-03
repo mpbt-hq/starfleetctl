@@ -21,9 +21,23 @@ func newProviderBackend(prov *Provider) (Backend, error) {
 		Client: newProviderHTTPClient(prov), UserAgent: prov.UserAgent,
 	}
 	if prov.Type == "opencode-zen" || strings.HasPrefix(prov.ID, "zen-") {
-		return NewOpenCodeZenBackend(cfg)
+		backend, err := NewOpenCodeZenBackend(cfg)
+		if err != nil {
+			return nil, err
+		}
+		if backend == nil {
+			return nil, errors.New("OpenCode Zen backend constructor returned nil")
+		}
+		return backend, nil
 	}
-	return NewOpenAIBackend(cfg)
+	backend, err := NewOpenAIBackend(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if backend == nil {
+		return nil, errors.New("OpenAI backend constructor returned nil")
+	}
+	return backend, nil
 }
 
 func newProviderHTTPClient(prov *Provider) *http.Client {
@@ -113,7 +127,7 @@ func (p *Proxy) forwardChatUnary(w http.ResponseWriter, r *http.Request, prov *P
 		p.forwardChat(w, r, prov, model, body, true, ship, requestedModel, effectiveLimit, sessionID)
 		return
 	}
-	backend := p.backends[prov.ID]
+	backend := p.backends.Get(prov.ID)
 	if backend == nil {
 		p.forwardChat(w, r, prov, model, body, false, ship, requestedModel, effectiveLimit, sessionID)
 		return
@@ -194,7 +208,7 @@ func (p *Proxy) forwardChatUnary(w http.ResponseWriter, r *http.Request, prov *P
 						} else {
 							w.Header().Del("X-Context-Limit")
 						}
-						backend = p.backends[prov.ID]
+						backend = p.backends.Get(prov.ID)
 						if backend == nil {
 							p.forwardChat(w, r, prov, model, body, false, ship, requestedModel, effectiveLimit, sessionID)
 							return

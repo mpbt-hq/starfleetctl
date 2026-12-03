@@ -56,6 +56,10 @@ type Config struct {
 	// the raw config (as they appeared before expansion). Used by the daemon
 	// to pick up missing keys from the user's opencode config. Not serialized.
 	EnvRefs []string
+
+	// backendRegistry is initialized once from the resolved provider list and
+	// shared by proxy/catalog/health consumers for this loaded config.
+	backendRegistry *BackendRegistry
 }
 
 // extractEnvRefs collects the env var names referenced in a raw config value.
@@ -356,6 +360,7 @@ func Load(root string) (*Config, error) {
 		out.Strategies = append(out.Strategies, strat)
 	}
 
+	out.backendRegistry = NewBackendRegistry(out.Providers)
 	return out, nil
 }
 
