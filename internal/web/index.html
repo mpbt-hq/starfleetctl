@@ -156,6 +156,7 @@
   <div class="tab on" data-p="status" onclick="show('status', true)" data-i18n="tab.fleet">Flotte</div>
   <div class="tab" data-p="tasks" onclick="show('tasks', true)" data-i18n="tab.tasks">Tasks</div>
   <div class="tab" data-p="bus" onclick="show('bus', true)" data-i18n="tab.bus">Bus</div>
+  <div class="tab" data-p="reconcile" onclick="show('reconcile', true)" data-i18n="tab.reconcile">Wormhole</div>
   <div class="tab" data-p="talk" onclick="show('talk', true)" data-i18n="tab.talk">Funk</div>
   <div class="tab" data-p="log" onclick="show('log', true)" data-i18n="tab.log">Log</div>
   <div class="tab" data-p="sessions" onclick="show('sessions', true);loadSessions()" data-i18n="tab.sessions">Sitzungen</div>
@@ -197,7 +198,23 @@
     <div class="card" id="board"></div>
   </section>
 
-  <section class="page" id="tasks">
+  <section class="page" id="reconcile">
+  <div class="card">
+    <div class="row">
+      <b class="grow" data-i18n="reconcile.title">Board ↔ Maildir reconciliation</b>
+      <button class="sec" onclick="loadReconcile()" data-i18n="reconcile.refresh">Refresh</button>
+    </div>
+    <div id="reconcile-meta" class="muted" style="margin-top:8px"></div>
+    <div class="muted" data-i18n="reconcile.note" style="margin-top:8px">
+      processed/ alone does not prove Comms import. External journal/inbox evidence shows Comms delivery; Comms seen/ does not prove a model response or task completion.
+    </div>
+  </div>
+  <div id="reconcile-sources"></div>
+  <div id="reconcile-ships"></div>
+  <div id="reconcile-orphans"></div>
+</section>
+
+<section class="page" id="tasks">
     <div class="card">
       <b data-i18n="task.new">Neue Aufgabe</b>
       <input id="t_title" data-i18n-ph="t_title.ph" placeholder="Titel" style="margin-top:8px">
@@ -641,7 +658,26 @@ const I18N = {
   de: {
     'app.title': 'Starfleet — Fleet Console',
     'h1.title': '★ Fleet Console',
-    'tab.fleet': 'Flotte', 'tab.tasks': 'Tasks', 'tab.bus': 'Bus', 'tab.talk': 'Funk',
+    'tab.fleet': 'Flotte', 'tab.tasks': 'Tasks', 'tab.bus': 'Bus', 'tab.reconcile': 'Wormhole', 'tab.talk': 'Funk',
+    'reconcile.title': 'Flottenboard ↔ Maildir-Abgleich', 'reconcile.refresh': 'Aktualisieren', 'reconcile.loading': 'Lade Abgleich…',
+    'reconcile.note': 'processed/ allein beweist keinen Comms-Import. Externer Journal-/Inbox-Nachweis zeigt die Comms-Zustellung; Comms seen/ beweist weder Modellantwort noch Aufgabenabschluss.',
+    'reconcile.snapshot': 'Snapshot', 'reconcile.boardUpdated': 'Board aktualisiert', 'reconcile.boardSource': 'Board-Quelle', 'reconcile.wormholeSource': 'Wormhole-Quelle',
+    'reconcile.enabled': 'aktiviert', 'reconcile.disabled': 'deaktiviert', 'reconcile.repositories': 'Repositories',
+    'reconcile.fetch': 'Letzter Fetch', 'reconcile.freshness': 'Frische', 'reconcile.registered': 'Registrierte Schiffe',
+    'reconcile.orphans': 'Verwaiste Mailboxen', 'reconcile.mailboxes': 'Mailboxen', 'reconcile.counts': 'new / cur / processed / failed',
+    'reconcile.latest': 'Neueste Nachricht', 'reconcile.evidence': 'Lifecycle-Nachweise', 'reconcile.published': 'Publiziert',
+    'reconcile.claimed': 'Beansprucht', 'reconcile.imported': 'In Comms importiert', 'reconcile.commsAck': 'Comms bestätigt',
+    'reconcile.session': 'Letzte Session-Referenz', 'reconcile.work': 'Board-Arbeitsstatus nach Nachricht',
+    'reconcile.modelAck': 'Modellantwort', 'reconcile.completion': 'Abschluss', 'reconcile.notObservable': 'nicht beobachtbar',
+    'reconcile.notCorrelated': 'nicht korreliert', 'reconcile.yes': 'ja', 'reconcile.no': 'nein',
+    'reconcile.none': 'Keine Abweichungen erkannt', 'reconcile.noRepos': 'Keine Wormhole-Repositories konfiguriert',
+    'reconcile.sourceError': 'Wormhole-Quelle nicht verfügbar', 'reconcile.stale': 'veraltet', 'reconcile.fresh': 'aktuell',
+    'reconcile.unknown': 'unbekannt', 'reconcile.boardStale': 'Board-Status veraltet',
+    'reconcile.missingMailbox': 'Mailbox fehlt', 'reconcile.offlineMailbox': 'Mailbox gehört zu einem Offline-Schiff', 'reconcile.orphanMailbox': 'Mailbox ohne registriertes Schiff',
+    'reconcile.pendingNew': 'Neue Nachrichten warten', 'reconcile.stuckCur': 'Alte Nachricht in cur/ (Alter ab Nachrichtenerstellung)',
+    'reconcile.failedMessages': 'Fehlgeschlagene Nachrichten', 'reconcile.processedNoAck': 'Importiert, aber noch kein Comms-seen/ACK',
+    'reconcile.staleRecent': 'Veralteter Board-Status trotz jüngster Mailbox-Aktivität',
+    'reconcile.processedAfterBoard': 'Importierte Nachricht ist neuer als der Board-Status',
     'tab.log': 'Log', 'tab.sessions': 'Sitzungen', 'tab.timers': 'Timer',
     'tab.reports': 'Berichte', 'tab.files': 'Files', 'tab.sops': 'SOPs',
     'ship.new': 'Neues Schiff', 'ns_name.ph': 'Name (leer = freier)',
@@ -762,7 +798,26 @@ const I18N = {
   en: {
     'app.title': 'Starfleet — Fleet Console',
     'h1.title': '★ Fleet Console',
-    'tab.fleet': 'Fleet', 'tab.tasks': 'Tasks', 'tab.bus': 'Bus', 'tab.talk': 'Radio',
+    'tab.fleet': 'Fleet', 'tab.tasks': 'Tasks', 'tab.bus': 'Bus', 'tab.reconcile': 'Wormhole', 'tab.talk': 'Radio',
+    'reconcile.title': 'Fleet board ↔ Maildir reconciliation', 'reconcile.refresh': 'Refresh', 'reconcile.loading': 'Loading reconciliation…',
+    'reconcile.note': 'processed/ alone does not prove Comms import. External journal/inbox evidence shows Comms delivery; Comms seen/ does not prove a model response or task completion.',
+    'reconcile.snapshot': 'Snapshot', 'reconcile.boardUpdated': 'Board updated', 'reconcile.boardSource': 'Board source', 'reconcile.wormholeSource': 'Wormhole source',
+    'reconcile.enabled': 'enabled', 'reconcile.disabled': 'disabled', 'reconcile.repositories': 'Repositories',
+    'reconcile.fetch': 'Last fetch', 'reconcile.freshness': 'Freshness', 'reconcile.registered': 'Registered ships',
+    'reconcile.orphans': 'Orphan mailboxes', 'reconcile.mailboxes': 'Mailboxes', 'reconcile.counts': 'new / cur / processed / failed',
+    'reconcile.latest': 'Newest message', 'reconcile.evidence': 'Lifecycle evidence', 'reconcile.published': 'Published',
+    'reconcile.claimed': 'Claimed', 'reconcile.imported': 'Imported to Comms', 'reconcile.commsAck': 'Comms acknowledged',
+    'reconcile.session': 'Last session reference', 'reconcile.work': 'Board work state after message',
+    'reconcile.modelAck': 'Model response', 'reconcile.completion': 'Completion', 'reconcile.notObservable': 'not observable',
+    'reconcile.notCorrelated': 'not correlated', 'reconcile.yes': 'yes', 'reconcile.no': 'no',
+    'reconcile.none': 'No discrepancies detected', 'reconcile.noRepos': 'No Wormhole repositories configured',
+    'reconcile.sourceError': 'Wormhole source unavailable', 'reconcile.stale': 'stale', 'reconcile.fresh': 'fresh',
+    'reconcile.unknown': 'unknown', 'reconcile.boardStale': 'Board status is stale',
+    'reconcile.missingMailbox': 'Mailbox missing', 'reconcile.offlineMailbox': 'Mailbox belongs to an offline ship', 'reconcile.orphanMailbox': 'Mailbox without a registered ship',
+    'reconcile.pendingNew': 'New messages pending', 'reconcile.stuckCur': 'Old message in cur/ (age is from message creation)',
+    'reconcile.failedMessages': 'Failed messages', 'reconcile.processedNoAck': 'Imported, but no Comms seen/ACK yet',
+    'reconcile.staleRecent': 'Stale board status despite recent mailbox activity',
+    'reconcile.processedAfterBoard': 'Imported message is newer than board status',
     'tab.log': 'Log', 'tab.sessions': 'Sessions', 'tab.timers': 'Timer',
     'tab.reports': 'Reports', 'tab.files': 'Files', 'tab.sops': 'SOPs',
     'ship.new': 'New ship', 'ns_name.ph': 'Name (empty = auto)',
@@ -906,19 +961,19 @@ function setLang(l){
 function show(p, push){
   const wasStatus = document.querySelector('.page.on')?.id === 'status';
   const nowStatus = p === 'status';
+  const wasReconcile = document.querySelector('.page.on')?.id === 'reconcile';
+  const nowReconcile = p === 'reconcile';
 
-  if (wasStatus && !nowStatus) {
-    stopBoardRefresh();
-  }
+  if (wasStatus && !nowStatus) stopBoardRefresh();
+  if (wasReconcile && !nowReconcile) stopReconcileRefresh();
 
   document.querySelectorAll('.page').forEach(s=>s.classList.toggle('on', s.id===p));
   document.querySelectorAll('#tabs .tab').forEach(t=>t.classList.toggle('on', t.dataset.p===p));
   if (push) history.pushState({tab:p, bus: curBus}, '');
   refresh();
 
-  if (nowStatus && !wasStatus) {
-    startBoardRefresh();
-  }
+  if (nowStatus && !wasStatus) startBoardRefresh();
+  if (nowReconcile && !wasReconcile) startReconcileRefresh();
 }
 
 function startBoardRefresh(){
@@ -1010,6 +1065,7 @@ async function refresh(){
   else if (cur==='reports') await loadReports();
   else if (cur==='files') await loadFiles();
   else if (cur==='sops') await loadSOPs();
+  else if (cur==='reconcile') await loadReconcile();
 }
 
 // --- SOP tab ---
@@ -1288,6 +1344,119 @@ async function loadIdentity(){
   try { identity = await api('/api/identity');
     document.getElementById('me').textContent = identity.ship_id ? '🛰 '+identity.ship_id : '';
   } catch(e){}
+}
+
+let reconcileRefreshInterval = null;
+function startReconcileRefresh(){
+  if (reconcileRefreshInterval) return;
+  reconcileRefreshInterval = setInterval(() => {
+    if (document.querySelector('.page.on')?.id === 'reconcile') loadReconcile();
+    else stopReconcileRefresh();
+  }, 30000);
+}
+function stopReconcileRefresh(){
+  if (reconcileRefreshInterval) {
+    clearInterval(reconcileRefreshInterval);
+    reconcileRefreshInterval = null;
+  }
+}
+function reconcileTime(value){
+  if (!value) return '—';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? esc(value) : esc(date.toLocaleString());
+}
+function reconcileYes(value){ return value ? t('reconcile.yes') : t('reconcile.no'); }
+function reconcileDiscrepancy(key){
+  const labels = {
+    board_stale: 'reconcile.boardStale',
+    missing_mailbox: 'reconcile.missingMailbox',
+    offline_mailbox: 'reconcile.offlineMailbox',
+    pending_new: 'reconcile.pendingNew',
+    stuck_cur: 'reconcile.stuckCur',
+    failed_messages: 'reconcile.failedMessages',
+    processed_without_comms_ack: 'reconcile.processedNoAck',
+    stale_board_with_recent_mail: 'reconcile.staleRecent',
+    processed_after_board_update: 'reconcile.processedAfterBoard',
+  };
+  return t(labels[key] || key);
+}
+async function loadReconcile(){
+  const meta = document.getElementById('reconcile-meta');
+  const sources = document.getElementById('reconcile-sources');
+  const ships = document.getElementById('reconcile-ships');
+  const orphans = document.getElementById('reconcile-orphans');
+  if (!meta || !sources || !ships || !orphans) return;
+  meta.textContent = t('reconcile.loading');
+  try {
+    const data = await api('/api/wormhole/reconcile');
+    meta.textContent = t('reconcile.snapshot') + ': ' + reconcileTime(data.generated_at);
+    const ws = data.wormhole_source || {};
+    const repos = Array.isArray(ws.repositories) ? ws.repositories : [];
+    sources.innerHTML = `
+      <div class="card">
+        <b>${t('reconcile.boardSource')}</b>
+        <div class="muted">${data.board_source?.available ? t('reconcile.yes') : t('reconcile.no')} · ${Number(data.board_source?.ship_count)||0} ${t('reconcile.registered').toLowerCase()}</div>
+        <b style="display:block;margin-top:8px">${t('reconcile.wormholeSource')}</b>
+        <div class="muted">${ws.available ? t('reconcile.yes') : t('reconcile.no')} · ${ws.enabled ? t('reconcile.enabled') : t('reconcile.disabled')} · ${repos.length} ${t('reconcile.repositories').toLowerCase()}</div>
+        ${ws.error ? '<div class="pill bad">'+esc(ws.error)+'</div>' : ''}
+      </div>
+      ${repos.map(repo=>`
+        <div class="card">
+          <div class="row"><b class="grow">${esc(repo.id)}</b><span class="pill ${repo.freshness==='fresh'?'ok':(repo.freshness==='stale'?'warn':'dim')}">${t('reconcile.'+(repo.freshness||'unknown'))}</span></div>
+          <div class="muted">${t('reconcile.fetch')}: ${reconcileTime(repo.last_fetched_at)} · ${repo.checkout_present ? 'checkout' : 'no checkout'} · ${repo.enabled ? t('reconcile.enabled') : t('reconcile.disabled')}</div>
+          ${repo.error ? '<div class="pill bad">'+esc(repo.error)+'</div>' : ''}
+        </div>`).join('')}
+      ${repos.length ? '' : '<div class="card muted">'+t('reconcile.noRepos')+'</div>'}
+    `;
+    const shipRows = Array.isArray(data.ships) ? data.ships : [];
+    ships.innerHTML = '<div class="row" style="margin:12px 2px"><b class="grow">'+t('reconcile.registered')+'</b><span class="muted">'+shipRows.length+'</span></div>' + (shipRows.length ? shipRows.map(ship=>{
+      const board = ship.board || {};
+      const mailboxes = Array.isArray(ship.mailboxes) ? ship.mailboxes : [];
+      const evidence = ship.evidence || {};
+      const discrepancies = Array.isArray(ship.discrepancies) ? ship.discrepancies : [];
+      const evidencePill = (label, value) => '<span class="pill '+(value?'ok':'dim')+'">'+esc(label)+': '+reconcileYes(value)+'</span>';
+      const mailboxHTML = mailboxes.map(m=>{
+        const counts = [m.new?.count||0,m.cur?.count||0,m.processed?.count||0,m.failed?.count||0].join(' / ');
+        const newestByState = [['new',m.new?.newest],['cur',m.cur?.newest],['processed',m.processed?.newest],['failed',m.failed?.newest]].filter(([,message])=>message);
+        const latestHTML = newestByState.map(([state,message])=>'<div class="muted">'+esc(state)+': '+esc(message.id)+' · '+reconcileTime(message.created_at)+' ('+esc(message.timestamp_source)+')</div>').join('');
+        const imported = m.latest_processed_evidence || {};
+        return `<div class="card" style="background:var(--bg2);margin-top:8px">
+          <div class="row"><b class="grow">${esc(m.repository)}</b><span class="pill dim">${t('reconcile.counts')}: ${counts}</span></div>
+          ${latestHTML}
+          ${m.error ? '<div class="pill warn">'+esc(m.error)+'</div>' : ''}
+          ${imported.external_record_found ? '<div class="muted">Comms '+esc(imported.comms_id||'')+' · '+(imported.published_to_comms?'published':'not published')+' · '+(imported.comms_seen?'seen':'not seen')+(imported.imported_at?' · '+reconcileTime(imported.imported_at):'')+'</div>' : (m.processed?.count ? '<div class="muted">processed/ has no external journal record (may be baseline-only)</div>' : '')}
+        </div>`;
+      }).join('');
+      return `<div class="card">
+        <div class="row"><b class="grow">${esc(ship.ship)}</b><span class="pill ${board.stale || board.state === 'offline' ? 'warn' : 'ok'}">${esc(board.state||'unknown')}${board.stale?' · '+t('reconcile.stale'):''}</span></div>
+        <div class="muted">${board.task?esc(board.task)+' · ':''}${board.runtime?esc(board.runtime)+' · ':''}${board.runtime_session_id?esc(board.runtime_session_id):t('reconcile.session')+': —'} · ${t('reconcile.boardUpdated')}: ${reconcileTime(board.updated)}</div>
+        <div class="row" style="margin-top:8px;gap:5px">
+          ${evidencePill(t('reconcile.published'),evidence.published)}
+          ${evidencePill(t('reconcile.claimed'),evidence.claimed)}
+          ${evidencePill(t('reconcile.imported'),evidence.imported)}
+          ${evidencePill(t('reconcile.commsAck'),evidence.comms_acknowledged)}
+          ${evidencePill(t('reconcile.session'),evidence.active_session)}
+        </div>
+        <div class="muted" style="margin-top:6px">${t('reconcile.modelAck')}: ${esc(evidence.model_acknowledgment||t('reconcile.notObservable'))} · ${t('reconcile.completion')}: ${esc(evidence.completion||t('reconcile.notCorrelated'))}</div>
+        ${evidence.work_started ? '<div class="muted">'+t('reconcile.work')+': '+t('reconcile.yes')+' (correlation only)</div>' : ''}
+        ${discrepancies.length ? '<div class="row" style="margin-top:8px">'+discrepancies.map(key=>'<span class="pill warn">'+esc(reconcileDiscrepancy(key))+'</span>').join('')+'</div>' : '<div class="muted" style="margin-top:8px">'+t('reconcile.none')+'</div>'}
+        ${mailboxHTML}
+      </div>`;
+    }).join('') : '<div class="card muted">'+t('reconcile.none')+'</div>');
+    const orphanRows = Array.isArray(data.orphan_mailboxes) ? data.orphan_mailboxes : [];
+    orphans.innerHTML = '<div class="row" style="margin:12px 2px"><b class="grow">'+t('reconcile.orphans')+'</b><span class="muted">'+orphanRows.length+'</span></div>' + (orphanRows.length ? orphanRows.map(m=>{
+      const newestByState = [['new',m.new?.newest],['cur',m.cur?.newest],['processed',m.processed?.newest],['failed',m.failed?.newest]].filter(([,message])=>message);
+      const latestHTML = newestByState.map(([state,message])=>'<div class="muted">'+esc(state)+': '+esc(message.id)+' · '+reconcileTime(message.created_at)+'</div>').join('');
+      return `
+        <div class="card"><div class="row"><b class="grow">${esc(m.ship)}</b><span class="pill warn">${t('reconcile.orphanMailbox')}</span></div><div class="muted">${esc(m.repository)} · ${t('reconcile.counts')}: ${m.new?.count||0} / ${m.cur?.count||0} / ${m.processed?.count||0} / ${m.failed?.count||0}</div>${latestHTML}</div>
+      `;
+    }).join('') : '');
+  } catch(e) {
+    meta.textContent = t('err.prefix') + esc(e.message);
+    sources.innerHTML = '';
+    ships.innerHTML = '';
+    orphans.innerHTML = '';
+  }
 }
 
 async function loadBoard(){

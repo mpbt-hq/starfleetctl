@@ -429,3 +429,49 @@ func TestAPIShipsIncludesRuntimeHealth(t *testing.T) {
 		}
 	}
 }
+
+
+func TestAPIWormholeReconcileWithoutCommsBus(t *testing.T) {
+	s := &Server{Root: t.TempDir()}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/api/wormhole/reconcile", nil)
+	s.apiWormholeReconcile(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d: %s", recorder.Code, http.StatusOK, recorder.Body.String())
+	}
+	if recorder.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", recorder.Header().Get("Cache-Control"))
+	}
+	var snapshot map[string]any
+	if err := json.Unmarshal(recorder.Body.Bytes(), &snapshot); err != nil {
+		t.Fatalf("decode reconciliation response: %v", err)
+	}
+}
+
+func TestAPIWormholeReconcileIsReadOnlyGET(t *testing.T) {
+	s := newTestServer(t)
+	code, raw := apiGetRaw(t, s.Handler(), "/api/wormhole/reconcile")
+	if code != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200: %s", code, raw)
+	}
+	var snapshot map[string]any
+	if err := json.Unmarshal(raw, &snapshot); err != nil {
+		t.Fatalf("decode reconciliation: %v: %s", err, raw)
+	}
+	board, ok := snapshot["board_source"].(map[string]any)
+	if !ok || board["available"] != true {
+		t.Fatalf("board source = %#v", snapshot["board_source"])
+	}
+	wormholeSource, ok := snapshot["wormhole_source"].(map[string]any)
+	if !ok || wormholeSource["available"] != true || wormholeSource["enabled"] != false {
+		t.Fatalf("wormhole source = %#v", snapshot["wormhole_source"])
+	}
+	if _, ok := snapshot["generated_at"].(string); !ok {
+		t.Fatalf("generated_at missing: %#v", snapshot["generated_at"])
+	}
+
+	status, body := apiPost(t, s.Handler(), "/api/wormhole/reconcile", map[string]any{})
+	if status != http.StatusMethodNotAllowed {
+		t.Fatalf("POST status = %d, want 405: %s", status, body)
+	}
+}

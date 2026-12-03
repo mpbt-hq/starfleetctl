@@ -43,6 +43,7 @@ import (
 	"github.com/metux/starfleetctl/internal/sop"
 	"github.com/metux/starfleetctl/internal/task"
 	"github.com/metux/starfleetctl/internal/timer"
+	"github.com/metux/starfleetctl/internal/wormhole"
 )
 
 //go:embed index.html
@@ -118,6 +119,7 @@ func (s *Server) Handler() http.Handler { return s.mux }
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("/api/board", s.apiBoard)
+	s.mux.HandleFunc("/api/wormhole/reconcile", s.apiWormholeReconcile)
 	s.mux.HandleFunc("/api/msgs", s.apiMsgs)
 	s.mux.HandleFunc("/api/inbox", s.apiInbox)
 	s.mux.HandleFunc("/api/asks", s.apiAsks)
@@ -300,6 +302,19 @@ type TimerInfo struct {
 	Text        string `json:"text"`
 	Type        string `json:"type"`
 	Persistent  bool   `json:"persistent"`
+}
+
+func (s *Server) apiWormholeReconcile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	var board []comms.BoardEntryJSON
+	if s.bus != nil {
+		board = s.bus.BoardEntries()
+	}
+	writeJSON(w, wormhole.Reconcile(s.Root, s.bus, board))
 }
 
 func (s *Server) apiBoard(w http.ResponseWriter, r *http.Request) {
