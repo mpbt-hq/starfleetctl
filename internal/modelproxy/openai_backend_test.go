@@ -284,7 +284,7 @@ func TestOpenAIBackendHonorsRequestCancellation(t *testing.T) {
 
 func TestOpenCodeZenBackendAppliesIdentityAndToolGate(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("User-Agent"); got != "opencode/1.2.3 ai-sdk/provider-utils/4.0.23" {
+		if got := r.Header.Get("User-Agent"); got != "opencode/1.2.3 ai-sdk/5.0" {
 			t.Errorf("User-Agent = %q", got)
 		}
 		if r.Header.Get("x-opencode-session") != "session-1" || r.Header.Get("x-opencode-session-id") != "session-1" {
@@ -318,7 +318,7 @@ func TestOpenCodeZenBackendAppliesIdentityAndToolGate(t *testing.T) {
 		Model: "model-a",
 		Messages: []BackendMessage{{Role: "user", Parts: []InputPart{{Kind: PartText, Text: "hello"}}}},
 		Metadata: map[string]string{
-			InvocationMetadataOpenCodeUserAgent: "opencode/1.2.3 ai-sdk/provider-utils/4.0.23",
+			InvocationMetadataOpenCodeUserAgent: "opencode/1.2.3 ai-sdk/5.0",
 			InvocationMetadataOpenCodeSessionID: "session-1",
 			InvocationMetadataOpenCodeClient: "ide",
 			InvocationMetadataOpenCodeProject: "project-1",
@@ -402,29 +402,147 @@ func TestOpenCodeZenBackendAppliesGateToStreaming(t *testing.T) {
 	}
 }
 
-func TestOpenCodeZenBackendRejectsNonProviderUtilsUserAgent(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("User-Agent"); got != "configured-agent" {
-			t.Errorf("User-Agent = %q, want configured fallback", got)
+
+func TestOpenAIBackendEncodesExtendedOptionsAndExtensions(t *testing.T) {
+	n := 3
+	logprobs := true
+	topLogprobs := 2
+	parallelToolCalls := false
+	store := false
+	frequencyPenalty := 0.25
+	presencePenalty := -0.5
+	backend := newTestOpenAIBackend(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		decoder := json.NewDecoder(r.Body)
+		decoder.UseNumber()
+		var body map[string]any
+		if err := decoder.Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		if body["n"] != json.Number("3") || body["frequency_penalty"] != json.Number("0.25") || body["presence_penalty"] != json.Number("-0.5") || body["max_completion_tokens"] != json.Number("512") {
+			t.Errorf("generation options = %#v", body)
+		}
+		if body["response_format"] == nil || body["stream_options"] == nil {
+			t.Errorf("structured response/stream options missing: %#v", body)
+		}
+		choice, ok := body["tool_choice"].(map[string]any)
+		if !ok || choice["type"] != "function" || choice["function"].(map[string]any)["name"] != "lookup" {
+			t.Errorf("function tool choice = %#v", body["tool_choice"])
+		}
+		if body["reasoning_effort"] != "high" || body["user"] != "client-7" || body["service_tier"] != "flex" {
+			t.Errorf("request identity/options = %#v", body)
+		}
+		if body["logprobs"] != true || body["top_logprobs"] != json.Number("2") || body["parallel_tool_calls"] != false || body["store"] != false {
+			t.Errorf("boolean/integer options = %#v", body)
+		}
+		if body["tool_choice"] == nil || body["custom_vendor_option"] == nil {
+			t.Errorf("tool choice or extension missing: %#v", body)
+		}
+		if body["model"] != "model-a" || body["n"] != json.Number("3") || body["stream"] != nil {
+			t.Errorf("typed fields did not take precedence over extensions: %#v", body)
+		}
+		messages, ok := body["messages"].([]any)
+		if !ok || len(messages) != 1 {
+			t.Fatalf("messages = %#v", body["messages"])
+		}
+		message, ok := messages[0].(map[string]any)
+		if !ok || message["cache_control"] == nil {
+			t.Errorf("message extension missing: %#v", messages[0])
+		}
+		content, ok := message["content"].([]any)
+		if !ok || len(content) != 3 {
+			t.Fatalf("content parts = %#v", message["content"])
+		}
+		audio, ok := content[0].(map[string]any)
+		if !ok || audio["type"] != "input_audio" || audio["input_audio"] == nil {
+			t.Errorf("audio extension was not preserved: %#v", content[0])
+		}
+		video, ok := content[1].(map[string]any)
+		if !ok || video["type"] != "video_url" || video["video_url"] == nil {
+			t.Errorf("video extension was not preserved: %#v", content[1])
+		}
+		file, ok := content[2].(map[string]any)
+		if !ok || file["type"] != "file" || file["file"] == nil {
+			t.Errorf("file extension was not preserved: %#v", content[2])
+		}
+		tools, ok := body["tools"].([]any)
+		if !ok || len(tools) != 1 {
+			t.Fatalf("tools = %#v", body["tools"])
+		}
+		tool := tools[0].(map[string]any)
+		function := tool["function"].(map[string]any)
+		if function["strict"] != true {
+			t.Errorf("tool extension missing: %#v", function)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"id":"resp-zen","model":"model-a","choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}`)
+		fmt.Fprint(w, `{"id":"resp-extended","model":"model-a","choices":[]}`)
 	}))
-	defer server.Close()
-	backend, err := NewOpenCodeZenBackend(OpenAIBackendConfig{
-		BaseURL: server.URL + "/v1",
-		UserAgent: "configured-agent",
-	})
-	if err != nil {
+	inv := Invocation{
+		Model: "model-a",
+		Messages: []BackendMessage{{
+			Role: "user",
+			Parts: []InputPart{
+				{
+					Kind: PartAudio,
+					Extensions: ExtensionBag{ExtensionNamespaceOpenAICompatible: {
+						"type": "input_audio",
+						"input_audio": map[string]any{"data": "AQID", "format": "wav"},
+					}},
+				},
+				{
+					Kind: PartVideo,
+					Extensions: ExtensionBag{ExtensionNamespaceOpenAICompatible: {
+						"type": "video_url",
+						"video_url": map[string]any{"url": "https://example.invalid/frame.mp4"},
+					}},
+				},
+				{
+					Kind: PartFile,
+					Extensions: ExtensionBag{ExtensionNamespaceOpenAICompatible: {
+						"type": "file",
+						"file": map[string]any{"file_id": "file-1"},
+					}},
+				},
+			},
+			Extensions: ExtensionBag{ExtensionNamespaceOpenAICompatible: {
+				"cache_control": map[string]any{"type": "ephemeral"},
+			}},
+		}},
+		Tools: []ToolDefinition{{
+			Name: "lookup", Parameters: map[string]any{"type": "object"},
+			Extensions: ExtensionBag{ExtensionNamespaceOpenAICompatible: {"strict": true}},
+		}},
+		Options: GenerationOptions{
+			MaxCompletionTokens: 512,
+			N: &n, FrequencyPenalty: &frequencyPenalty, PresencePenalty: &presencePenalty,
+			Logprobs: &logprobs, TopLogprobs: &topLogprobs,
+			ReasoningEffort: "high", User: "client-7", ServiceTier: "flex",
+			ParallelToolCalls: &parallelToolCalls, Store: &store,
+			ResponseFormat: map[string]any{"type": "json_object"},
+			StreamOptions: map[string]any{"include_usage": true},
+			ToolChoice: &ToolChoice{Mode: "function", Name: "lookup"},
+		},
+		Extensions: ExtensionBag{ExtensionNamespaceOpenAICompatible: {
+			"custom_vendor_option": map[string]any{"large_number": json.Number("9007199254740993")},
+			"model": "must-not-override",
+			"messages": []any{map[string]any{"role": "assistant", "content": "must-not-override"}},
+			"stream": true,
+			"n": 99,
+		}},
+	}
+	if _, err := backend.Invoke(context.Background(), inv); err != nil {
 		t.Fatal(err)
 	}
-	_, err = backend.Invoke(context.Background(), Invocation{
-		Model: "model-a",
-		Metadata: map[string]string{
-			InvocationMetadataOpenCodeUserAgent: "opencode/1.2.3 ai-sdk/5.0",
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
+}
+
+func TestOpenAIBackendRejectsInvalidToolChoice(t *testing.T) {
+	for _, choice := range []*ToolChoice{
+		{Mode: "function"},
+		{Mode: "auto", Name: "lookup"},
+		{Mode: "unsupported"},
+	} {
+		if _, err := openAIRequest(Invocation{Model: "model-a", Options: GenerationOptions{ToolChoice: choice}}, false); err == nil {
+			t.Errorf("openAIRequest accepted invalid tool choice %+v", choice)
+		}
 	}
 }

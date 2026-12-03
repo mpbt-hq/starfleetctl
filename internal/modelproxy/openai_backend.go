@@ -105,7 +105,7 @@ func (b *OpenAIBackend) applyOpenCodeZenHeaders(req *http.Request, inv Invocatio
 		return metadata[key]
 	}
 	userAgent := get(InvocationMetadataOpenCodeUserAgent)
-	if userAgent == "" || !strings.HasPrefix(userAgent, "opencode/") || !strings.Contains(userAgent, "ai-sdk/provider-utils/") {
+	if userAgent == "" || !strings.HasPrefix(userAgent, "opencode/") || !strings.Contains(userAgent, "ai-sdk/") {
 		userAgent = b.userAgent
 		if userAgent == "" {
 			userAgent = defaultOpenCodeZenUserAgent
@@ -145,6 +145,10 @@ func (b *OpenAIBackend) marshalChatRequest(inv Invocation, streaming bool) ([]by
 		return nil, err
 	}
 	body, err := json.Marshal(wire)
+	if err != nil {
+		return nil, err
+	}
+	body, err = mergeOpenAIExtensionObject(body, inv.Extensions, "model", "messages", "tools", "stream")
 	if err != nil {
 		return nil, err
 	}
@@ -251,15 +255,31 @@ func cloneStringMap(src map[string]string) map[string]string {
 }
 
 type openAIChatRequest struct {
-	Model       string          `json:"model"`
-	Messages    []openAIMessage `json:"messages"`
-	Tools       []openAITool    `json:"tools,omitempty"`
-	Stream      bool            `json:"stream,omitempty"`
-	MaxTokens   int             `json:"max_tokens,omitempty"`
-	Temperature *float64        `json:"temperature,omitempty"`
-	TopP        *float64        `json:"top_p,omitempty"`
-	Stop        []string        `json:"stop,omitempty"`
-	Seed        *int64          `json:"seed,omitempty"`
+	Model               string          `json:"model"`
+	Messages            []openAIMessage `json:"messages"`
+	Tools               []openAITool    `json:"tools,omitempty"`
+	Stream              bool            `json:"stream,omitempty"`
+	MaxTokens           int             `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int             `json:"max_completion_tokens,omitempty"`
+	Temperature         *float64        `json:"temperature,omitempty"`
+	TopP                *float64        `json:"top_p,omitempty"`
+	Stop                []string        `json:"stop,omitempty"`
+	Seed                *int64          `json:"seed,omitempty"`
+	N                   *int            `json:"n,omitempty"`
+	FrequencyPenalty    *float64        `json:"frequency_penalty,omitempty"`
+	PresencePenalty     *float64        `json:"presence_penalty,omitempty"`
+	LogitBias           map[string]int  `json:"logit_bias,omitempty"`
+	User                string          `json:"user,omitempty"`
+	ResponseFormat      map[string]any  `json:"response_format,omitempty"`
+	Logprobs            *bool           `json:"logprobs,omitempty"`
+	TopLogprobs         *int            `json:"top_logprobs,omitempty"`
+	StreamOptions       map[string]any  `json:"stream_options,omitempty"`
+	ReasoningEffort     string          `json:"reasoning_effort,omitempty"`
+	ToolChoice          any             `json:"tool_choice,omitempty"`
+	ParallelToolCalls   *bool           `json:"parallel_tool_calls,omitempty"`
+	ServiceTier         string          `json:"service_tier,omitempty"`
+	Store               *bool           `json:"store,omitempty"`
+	Metadata            map[string]any  `json:"metadata,omitempty"`
 }
 
 type openAIMessage struct {
@@ -268,12 +288,32 @@ type openAIMessage struct {
 	Content    any              `json:"content,omitempty"`
 	ToolCallID string           `json:"tool_call_id,omitempty"`
 	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
+	Extensions ExtensionBag     `json:"-"`
+}
+
+func (m openAIMessage) MarshalJSON() ([]byte, error) {
+	type plain openAIMessage
+	body, err := json.Marshal(plain(m))
+	if err != nil {
+		return nil, err
+	}
+	return mergeOpenAIExtensionObject(body, m.Extensions)
 }
 
 type openAIContentPart struct {
-	Type     string          `json:"type"`
-	Text     string          `json:"text,omitempty"`
-	ImageURL *openAIImageURL `json:"image_url,omitempty"`
+	Type       string          `json:"type"`
+	Text       string          `json:"text,omitempty"`
+	ImageURL   *openAIImageURL `json:"image_url,omitempty"`
+	Extensions ExtensionBag    `json:"-"`
+}
+
+func (p openAIContentPart) MarshalJSON() ([]byte, error) {
+	type plain openAIContentPart
+	body, err := json.Marshal(plain(p))
+	if err != nil {
+		return nil, err
+	}
+	return mergeOpenAIExtensionObject(body, p.Extensions)
 }
 
 type openAIImageURL struct {
@@ -289,13 +329,33 @@ type openAIToolDefinition struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
 	Parameters  map[string]any `json:"parameters,omitempty"`
+	Extensions  ExtensionBag   `json:"-"`
+}
+
+func (t openAIToolDefinition) MarshalJSON() ([]byte, error) {
+	type plain openAIToolDefinition
+	body, err := json.Marshal(plain(t))
+	if err != nil {
+		return nil, err
+	}
+	return mergeOpenAIExtensionObject(body, t.Extensions)
 }
 
 type openAIToolCall struct {
-	ID       string             `json:"id,omitempty"`
-	Type     string             `json:"type,omitempty"`
-	Index    int                `json:"index,omitempty"`
-	Function openAIFunctionCall `json:"function"`
+	ID         string             `json:"id,omitempty"`
+	Type       string             `json:"type,omitempty"`
+	Index      int                `json:"index,omitempty"`
+	Function   openAIFunctionCall `json:"function"`
+	Extensions ExtensionBag       `json:"-"`
+}
+
+func (c openAIToolCall) MarshalJSON() ([]byte, error) {
+	type plain openAIToolCall
+	body, err := json.Marshal(plain(c))
+	if err != nil {
+		return nil, err
+	}
+	return mergeOpenAIExtensionObject(body, c.Extensions)
 }
 
 type openAIFunctionCall struct {
@@ -303,20 +363,84 @@ type openAIFunctionCall struct {
 	Arguments string `json:"arguments,omitempty"`
 }
 
+func mergeOpenAIExtensionObject(body []byte, extensions ExtensionBag, reservedKeys ...string) ([]byte, error) {
+	values := extensions[ExtensionNamespaceOpenAICompatible]
+	if len(values) == 0 {
+		return body, nil
+	}
+	reserved := make(map[string]struct{}, len(reservedKeys))
+	for _, key := range reservedKeys {
+		reserved[key] = struct{}{}
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return nil, err
+	}
+	for key, value := range values {
+		if _, blocked := reserved[key]; blocked {
+			continue
+		}
+		if _, exists := fields[key]; exists {
+			continue
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return nil, fmt.Errorf("modelproxy: encode OpenAI extension %q: %w", key, err)
+		}
+		fields[key] = encoded
+	}
+	return json.Marshal(fields)
+}
+
+func encodeOpenAIToolChoice(choice *ToolChoice) (any, error) {
+	if choice == nil {
+		return nil, nil
+	}
+	switch choice.Mode {
+	case "auto", "none", "required":
+		if choice.Name != "" {
+			return nil, ProviderError{Kind: ProviderErrorInvalidRequest, Message: "tool choice name is only valid for function mode"}
+		}
+		return choice.Mode, nil
+	case "function":
+		if strings.TrimSpace(choice.Name) == "" {
+			return nil, ProviderError{Kind: ProviderErrorInvalidRequest, Message: "function tool choice requires a name"}
+		}
+		return map[string]any{
+			"type": "function",
+			"function": map[string]string{"name": choice.Name},
+		}, nil
+	default:
+		return nil, ProviderError{Kind: ProviderErrorInvalidRequest, Message: fmt.Sprintf("unsupported tool choice mode %q", choice.Mode)}
+	}
+}
+
 func openAIRequest(inv Invocation, stream bool) (openAIChatRequest, error) {
 	if strings.TrimSpace(inv.Model) == "" {
 		return openAIChatRequest{}, ProviderError{Kind: ProviderErrorInvalidRequest, Message: "model is required"}
 	}
+	toolChoice, err := encodeOpenAIToolChoice(inv.Options.ToolChoice)
+	if err != nil {
+		return openAIChatRequest{}, err
+	}
 	out := openAIChatRequest{
 		Model: inv.Model, Stream: stream, MaxTokens: inv.Options.MaxOutputTokens,
+		MaxCompletionTokens: inv.Options.MaxCompletionTokens,
 		Temperature: inv.Options.Temperature, TopP: inv.Options.TopP,
 		Stop: append([]string(nil), inv.Options.Stop...), Seed: inv.Options.Seed,
+		N: inv.Options.N, FrequencyPenalty: inv.Options.FrequencyPenalty,
+		PresencePenalty: inv.Options.PresencePenalty, LogitBias: inv.Options.LogitBias,
+		User: inv.Options.User, ResponseFormat: inv.Options.ResponseFormat,
+		Logprobs: inv.Options.Logprobs, TopLogprobs: inv.Options.TopLogprobs,
+		StreamOptions: inv.Options.StreamOptions, ReasoningEffort: inv.Options.ReasoningEffort,
+		ToolChoice: toolChoice, ParallelToolCalls: inv.Options.ParallelToolCalls,
+		ServiceTier: inv.Options.ServiceTier, Store: inv.Options.Store, Metadata: inv.Options.Metadata,
 	}
 	for _, message := range inv.Messages {
-		wire := openAIMessage{Role: message.Role, Name: message.Name, ToolCallID: message.ToolCallID}
+		wire := openAIMessage{Role: message.Role, Name: message.Name, ToolCallID: message.ToolCallID, Extensions: message.Extensions}
 		for _, call := range message.ToolCalls {
 			wire.ToolCalls = append(wire.ToolCalls, openAIToolCall{
-				ID: call.ID, Type: "function",
+				ID: call.ID, Type: "function", Extensions: call.Extensions,
 				Function: openAIFunctionCall{Name: call.Name, Arguments: call.Arguments},
 			})
 		}
@@ -330,7 +454,7 @@ func openAIRequest(inv Invocation, stream bool) (openAIChatRequest, error) {
 	for _, tool := range inv.Tools {
 		out.Tools = append(out.Tools, openAITool{
 			Type: "function",
-			Function: openAIToolDefinition{Name: tool.Name, Description: tool.Description, Parameters: tool.Parameters},
+			Function: openAIToolDefinition{Name: tool.Name, Description: tool.Description, Parameters: tool.Parameters, Extensions: tool.Extensions},
 		})
 	}
 	return out, nil
@@ -340,14 +464,14 @@ func encodeOpenAIInputParts(parts []InputPart) (any, error) {
 	if len(parts) == 0 {
 		return nil, nil
 	}
-	if len(parts) == 1 && parts[0].Kind == PartText {
+	if len(parts) == 1 && parts[0].Kind == PartText && len(parts[0].Extensions[ExtensionNamespaceOpenAICompatible]) == 0 {
 		return parts[0].Text, nil
 	}
 	encoded := make([]openAIContentPart, 0, len(parts))
 	for _, part := range parts {
 		switch part.Kind {
 		case PartText:
-			encoded = append(encoded, openAIContentPart{Type: "text", Text: part.Text})
+			encoded = append(encoded, openAIContentPart{Type: "text", Text: part.Text, Extensions: part.Extensions})
 		case PartImage:
 			imageURL := part.URI
 			if imageURL == "" && len(part.Data) > 0 && part.MIMEType != "" {
@@ -356,9 +480,17 @@ func encodeOpenAIInputParts(parts []InputPart) (any, error) {
 			if imageURL == "" {
 				return nil, ProviderError{Kind: ProviderErrorInvalidRequest, Message: "image part requires a URI or data with MIME type"}
 			}
-			encoded = append(encoded, openAIContentPart{Type: "image_url", ImageURL: &openAIImageURL{URL: imageURL}})
+			encoded = append(encoded, openAIContentPart{Type: "image_url", ImageURL: &openAIImageURL{URL: imageURL}, Extensions: part.Extensions})
 		default:
-			return nil, ProviderError{Kind: ProviderErrorInvalidRequest, Message: fmt.Sprintf("OpenAI-compatible adapter does not support input part kind %q", part.Kind)}
+			values := part.Extensions[ExtensionNamespaceOpenAICompatible]
+			if len(values) == 0 {
+				return nil, ProviderError{Kind: ProviderErrorInvalidRequest, Message: fmt.Sprintf("OpenAI-compatible adapter does not support input part kind %q without an extension payload", part.Kind)}
+			}
+			typeName := string(part.Kind)
+			if value, ok := values["type"].(string); ok && value != "" {
+				typeName = value
+			}
+			encoded = append(encoded, openAIContentPart{Type: typeName, Extensions: part.Extensions})
 		}
 	}
 	return encoded, nil
