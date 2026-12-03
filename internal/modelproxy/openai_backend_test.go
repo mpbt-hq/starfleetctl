@@ -211,6 +211,28 @@ func TestOpenAIBackendStreamFailureIsTerminalEvent(t *testing.T) {
 	}
 }
 
+func TestOpenAIBackendStreamNormalizesProviderError(t *testing.T) {
+	backend := newTestOpenAIBackend(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "data: {\\"error\\":{\\"message\\":\\"rate limited\\",\\"type\\":\\"rate_limit_error\\",\\"code\\":\\"rate_limit_exceeded\\"}}\\n\\n")
+	}))
+	stream, err := backend.Stream(context.Background(), Invocation{Model: "model-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	event, err := stream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed, ok := event.(StreamFailed)
+	if !ok || failed.Error.Kind != ProviderErrorRateLimited || !failed.Error.Retryable || failed.Error.Metadata["provider_code"] != "rate_limit_exceeded" {
+		t.Fatalf("stream failure = %#v, want retryable rate-limit error", event)
+	}
+	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
+		t.Fatalf("Recv after terminal failure = %v, want EOF", err)
+	}
+}
+
 func TestOpenAIBackendStreamWithoutDoneFails(t *testing.T) {
 	backend := newTestOpenAIBackend(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
