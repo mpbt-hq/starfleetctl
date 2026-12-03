@@ -195,6 +195,12 @@ func TestProxyModelInfoAndModelSetShareOneCatalogSnapshot(t *testing.T) {
 	}
 }
 
+func TestProviderHTTPStatusMapsBackendFaultToBadRequest(t *testing.T) {
+	if got := providerHTTPStatus(ProviderError{Kind: ProviderErrorBackendFault}); got != http.StatusBadRequest {
+		t.Fatalf("providerHTTPStatus(backend fault) = %d, want %d", got, http.StatusBadRequest)
+	}
+}
+
 func TestProviderHTTPClientPreservesDefaultProxyTransport(t *testing.T) {
 	client := newProviderHTTPClient(&Provider{})
 	transport, ok := client.Transport.(*http.Transport)

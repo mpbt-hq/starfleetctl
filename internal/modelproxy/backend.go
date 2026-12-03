@@ -219,8 +219,11 @@ type ProviderErrorKind string
 
 const (
 	ProviderErrorInvalidRequest ProviderErrorKind = "invalid_request"
+	ProviderErrorNotFound       ProviderErrorKind = "not_found"
+	ProviderErrorBackendFault   ProviderErrorKind = "backend_fault"
 	ProviderErrorAuthentication ProviderErrorKind = "authentication"
 	ProviderErrorRateLimited    ProviderErrorKind = "rate_limited"
+	ProviderErrorServerError    ProviderErrorKind = "server_error"
 	ProviderErrorUnavailable    ProviderErrorKind = "unavailable"
 	ProviderErrorTimeout        ProviderErrorKind = "timeout"
 	ProviderErrorProtocol       ProviderErrorKind = "protocol"
