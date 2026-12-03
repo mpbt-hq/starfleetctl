@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 )
 
@@ -125,6 +126,63 @@ func seedModelProxyConfig(t *testing.T, root, prov string) string {
 	t.Cleanup(srv.Close)
 	addr := srv.Listener.Addr().String()
 
+	writeModelProxyConfig(t, root, prov, addr)
+	return addr
+}
+
+// TestAPIModelsReusesProviderCatalogSnapshot ensures the API does not fetch
+// the same provider catalog once for display and again for availability.
+func TestAPIModelsReusesProviderCatalogSnapshot(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]string{{"id": "nvidia/model-a"}},
+		})
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	writeModelProxyConfig(t, root, "nim-proxy", srv.Listener.Addr().String())
+	server := &Server{Root: root}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/api/models", nil)
+	server.apiModels(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("apiModels status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("provider catalog requests = %d, want one shared snapshot", got)
+	}
+}
+
+// TestFilterAvailableModelsKeepsModelsWhenDiscoveryFails ensures an empty
+// local-proxy response accompanied by a discovery error is not treated as a
+// successful empty catalog.
+func TestFilterAvailableModelsKeepsModelsWhenDiscoveryFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data":  []map[string]string{},
+			"error": "upstream unavailable",
+		})
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	writeModelProxyConfig(t, root, "nim-proxy", srv.Listener.Addr().String())
+	models := []modelEntry{{
+		ID: "nim-proxy/nvidia/model-a", Provider: "nim-proxy", Label: "Model A",
+	}}
+	got := filterAvailableModels(root, models)
+	if len(got) != 1 || got[0].ID != models[0].ID {
+		t.Fatalf("models after failed discovery = %+v, want original model retained", got)
+	}
+}
+
+func writeModelProxyConfig(t *testing.T, root, prov, addr string) {
+	t.Helper()
 	confDir := filepath.Join(root, ".starfleet-ai", "conf")
 	if err := os.MkdirAll(confDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -138,5 +196,4 @@ func seedModelProxyConfig(t *testing.T, root, prov string) string {
 	if err := os.WriteFile(filepath.Join(confDir, "model-proxy.yaml"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return addr
 }
