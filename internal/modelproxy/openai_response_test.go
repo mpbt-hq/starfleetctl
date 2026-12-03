@@ -146,12 +146,12 @@ func TestOpenAIBackendStreamPreservesChoiceIndicesAndSSEMetadata(t *testing.T) {
 	}
 	if len(contents) != 3 || contents[0].Index != 2 || contents[1].Index != 2 ||
 		contents[2].Index != 0 || contents[1].Part.Kind != PartImage ||
-		contents[0].Extensions[ExtensionNamespaceOpenAICompatible]["vendor_delta"] == nil {
+		contents[0].DeltaExtensions[ExtensionNamespaceOpenAICompatible]["vendor_delta"] == nil {
 		t.Fatalf("content choice indices/parts/extensions = %+v", contents)
 	}
 	if len(toolCalls) != 1 || toolCalls[0].ChoiceIndex != 2 || toolCalls[0].Index != 1 ||
-		toolCalls[0].Extensions[ExtensionNamespaceOpenAICompatible]["vendor_delta"] == nil ||
-		toolCalls[0].Extensions[ExtensionNamespaceOpenAICompatible]["provider_call_delta"] == nil {
+		toolCalls[0].DeltaExtensions[ExtensionNamespaceOpenAICompatible]["vendor_delta"] == nil ||
+		toolCalls[0].ToolCallExtensions[ExtensionNamespaceOpenAICompatible]["provider_call_delta"] == nil {
 		t.Fatalf("tool-call indices/extensions = %+v", toolCalls)
 	}
 	if completed == nil || completed.FinishReason != "stop" || len(completed.Choices) != 2 ||
