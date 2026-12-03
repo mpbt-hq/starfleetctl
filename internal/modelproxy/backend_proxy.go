@@ -75,16 +75,6 @@ func newProviderHTTPClient(prov *Provider) *http.Client {
 	return &http.Client{Transport: transport}
 }
 
-func providerRequestTimeout(prov *Provider) time.Duration {
-	if prov.Timeout > 0 {
-		return prov.Timeout
-	}
-	if prov.Type == "opencode-zen" || strings.HasPrefix(prov.ID, "zen-") {
-		return 15 * time.Second
-	}
-	return 30 * time.Second
-}
-
 func isProviderSaturationError(providerErr ProviderError) bool {
 	if providerErr.Kind == ProviderErrorRateLimited {
 		return true
@@ -142,8 +132,8 @@ func openAIInvocationMetadata(r *http.Request, sessionID string) map[string]stri
 }
 
 // forwardChatUnary executes non-streaming requests through the normalized
-// Backend boundary. Streaming remains on the legacy relay path until its
-// event-to-SSE frontend is migrated separately.
+// Backend boundary. Strategy and retry policy are supplied to the transport-
+// independent unary execution engine.
 func (p *Proxy) forwardChatUnary(w http.ResponseWriter, r *http.Request, prov *Provider, model string, body []byte, ship, requestedModel string, effectiveLimit int, sessionID string) {
 	inv, streaming, err := decodeOpenAIChatRequest(body)
 	if err != nil {
@@ -164,153 +154,151 @@ func (p *Proxy) forwardChatUnary(w http.ResponseWriter, r *http.Request, prov *P
 	inv.ReplaySafe = true
 	inv.Metadata = openAIInvocationMetadata(r, sessionID)
 
+	strat := p.getStrategyForModel(requestedModel)
 	attempts := prov.MaxRetries + 1
-	if p.getStrategyForModel(requestedModel) != nil && attempts < 2 {
+	if strat != nil && attempts < 2 {
 		attempts = 2
 	}
-	retries := 0
 	startTime := time.Now()
-	for attempt := 1; attempt <= attempts; attempt++ {
-		if !p.waitForSaturationGate(r.Context(), prov.ID) {
-			p.tracker.record(ship, prov.ID, requestedModel, nil, retries, true)
-			writeErr(w, http.StatusServiceUnavailable, fmt.Sprintf("provider %s saturated, request cancelled", prov.ID))
-			return
-		}
-		ctx := r.Context()
-		cancel := func() {}
-		if timeout := providerRequestTimeout(prov); timeout > 0 {
-			ctx, cancel = context.WithTimeout(ctx, timeout)
-		}
-		response, invokeErr := backend.Invoke(ctx, inv)
-		cancel()
-		if invokeErr != nil {
-			if r.Context().Err() != nil {
-				p.tracker.record(ship, prov.ID, requestedModel, nil, retries, true)
-				return
+	result := executeUnaryBackend(r.Context(), inv, unaryExecutionTarget{
+		provider: prov, backend: backend, model: model, contextLimit: effectiveLimit,
+	}, attempts, unaryExecutionPolicy{
+		beforeAttempt: func(ctx context.Context, currentProvider *Provider) error {
+			if !p.waitForSaturationGate(ctx, currentProvider.ID) {
+				return fmt.Errorf("provider %s saturated, request cancelled", currentProvider.ID)
 			}
-			providerErr, ok := IsProviderError(invokeErr)
-			if !ok {
-				switch {
-				case errors.Is(invokeErr, context.DeadlineExceeded):
-					providerErr = ProviderError{Kind: ProviderErrorTimeout, Message: invokeErr.Error(), Retryable: true, Cause: invokeErr}
-				case errors.Is(invokeErr, context.Canceled):
-					providerErr = ProviderError{Kind: ProviderErrorUnavailable, Message: invokeErr.Error(), Retryable: true, Cause: invokeErr}
-				default:
-					providerErr = ProviderError{Kind: ProviderErrorInternal, Message: invokeErr.Error(), Cause: invokeErr}
-				}
-			}
+			return nil
+		},
+		onSuccess: func(currentProvider *Provider) {
+			p.clearSaturation(currentProvider.ID)
+		},
+		onFailure: func(target unaryExecutionTarget, providerErr ProviderError, attempt, maxAttempts int) unaryRetryDecision {
 			isSaturation := isProviderSaturationError(providerErr)
 			isServerError := providerErr.Kind == ProviderErrorServerError
 			isUpstreamFault := providerErr.Kind == ProviderErrorBackendFault || upstreamFaultText(providerErr.Message)
 			isNotFound := providerErr.Kind == ProviderErrorNotFound
-			if (isUpstreamFault || isNotFound) && attempts < 2 {
-				attempts = 2
-				p.logf("%s/%s: provider error %s/upstream fault on attempt 1 — extending budget to 2 attempts", ship, prov.ID, providerErr.Kind)
+			if (isUpstreamFault || isNotFound) && maxAttempts < 2 {
+				maxAttempts = 2
+				p.logf("%s/%s: provider error %s/upstream fault on attempt %d — extending budget to %d attempts", ship, target.provider.ID, providerErr.Kind, attempt, maxAttempts)
 			}
-			strat := p.getStrategyForModel(requestedModel)
-			if attempt < attempts && (providerErr.Retryable || isSaturation || isUpstreamFault || isNotFound) {
+			if attempt < maxAttempts && (providerErr.Retryable || isSaturation || isUpstreamFault || isNotFound) {
 				if isSaturation {
-					p.recordSaturationDelay(prov, providerErr.RetryAfter)
+					p.recordSaturationDelay(target.provider, providerErr.RetryAfter)
 				}
 				shouldReroute := strat != nil && (isSaturation || isServerError || isUpstreamFault || isNotFound)
 				if shouldReroute {
-					p.logf("%s/%s: provider failure on model %s — trying next model in strategy %s", ship, prov.ID, model, strat.Name)
-					p.checkCircuitBreaker(strat, model)
+					p.logf("%s/%s: provider failure on model %s — trying next model in strategy %s", ship, target.provider.ID, target.model, strat.Name)
+					p.checkCircuitBreaker(strat, target.model)
 					strat.mu.Lock()
-					if cb := strat.CircuitBreakers[model]; cb != nil {
+					if cb := strat.CircuitBreakers[target.model]; cb != nil {
 						cb.mu.Lock()
 						cb.State = CircuitBreakerOpen
 						cb.LastStateChange = time.Now()
 						cb.mu.Unlock()
 					}
 					strat.mu.Unlock()
-					newModel, newProv, routeErr := p.routeStrategyModel(strat, sessionID, requestedModel)
-					if routeErr == nil && newProv != nil && newModel != model {
-						p.logf("%s/%s: switched to model %s (provider %s)", ship, prov.ID, newModel, newProv.ID)
-						model, prov = newModel, newProv
-						inv.Model = newModel
-						effectiveLimit = p.strategyModelContextLimit(strat, newModel)
-						if effectiveLimit > 0 {
-							w.Header().Set("X-Context-Limit", strconv.Itoa(effectiveLimit))
-						} else {
-							w.Header().Del("X-Context-Limit")
+					newModel, newProvider, routeErr := p.routeStrategyModel(strat, sessionID, requestedModel)
+					if routeErr == nil && newProvider != nil && newModel != target.model {
+						p.logf("%s/%s: switched to model %s (provider %s)", ship, target.provider.ID, newModel, newProvider.ID)
+						newBackend, newBackendErr := p.backendForProvider(newProvider)
+						newTarget := unaryExecutionTarget{
+							provider: newProvider, backend: newBackend, model: newModel,
+							contextLimit: p.strategyModelContextLimit(strat, newModel),
 						}
-						backend, backendErr = p.backendForProvider(prov)
-						if backendErr != nil {
-							providerErr := streamProviderError(backendErr)
-							p.tracker.record(ship, prov.ID, requestedModel, nil, retries, true)
-							p.recordStrategyMetrics(strat, model, time.Since(startTime), 0, backendErr)
-							p.checkCircuitBreaker(strat, model)
-							writeProviderError(w, providerErr)
-							return
+						if newBackendErr != nil {
+							return unaryRetryDecision{target: &newTarget, terminalErr: newBackendErr, maxAttempts: maxAttempts}
 						}
-						attempts = prov.MaxRetries + 1
-						if attempts < 2 {
-							attempts = 2
+						newAttempts := newProvider.MaxRetries + 1
+						if newAttempts < 2 {
+							newAttempts = 2
 						}
-						attempt = 0
-						retries = 0
-						continue
+						return unaryRetryDecision{retry: true, target: &newTarget, maxAttempts: newAttempts, resetBudget: true}
 					}
-					p.logf("%s/%s: no alternative model available in strategy %s", ship, prov.ID, strat.Name)
+					p.logf("%s/%s: no alternative model available in strategy %s", ship, target.provider.ID, strat.Name)
 				}
-				retries++
-				if !isSaturation {
-					if waitErr := waitRetry(r.Context(), providerRetryDelay(prov, providerErr)); waitErr != nil {
-						p.tracker.record(ship, prov.ID, requestedModel, nil, retries, true)
-						writeErr(w, http.StatusServiceUnavailable, waitErr.Error())
-						return
-					}
+				delay := providerRetryDelay(target.provider, providerErr)
+				if isSaturation {
+					delay = 0
 				}
-				continue
+				return unaryRetryDecision{retry: true, maxAttempts: maxAttempts, delay: delay, wait: !isSaturation}
 			}
 			if isSaturation {
-				p.recordSaturationDelay(prov, providerErr.RetryAfter)
+				p.recordSaturationDelay(target.provider, providerErr.RetryAfter)
 			}
-			p.tracker.record(ship, prov.ID, requestedModel, nil, retries, true)
-			if strat != nil {
-				p.recordStrategyMetrics(strat, model, time.Since(startTime), 0, invokeErr)
-				p.checkCircuitBreaker(strat, model)
-			}
-			writeProviderError(w, providerErr)
-			return
-		}
+			return unaryRetryDecision{maxAttempts: maxAttempts}
+		},
+	})
 
-		p.clearSaturation(prov.ID)
-		responseBody, encodeErr := encodeOpenAIChatResponse(response)
+	target := result.target
+	if result.targetChanged {
+		if target.contextLimit > 0 {
+			w.Header().Set("X-Context-Limit", strconv.Itoa(target.contextLimit))
+		} else {
+			w.Header().Del("X-Context-Limit")
+		}
+	}
+	switch result.stage {
+	case unaryExecutionStageBeforeAttempt:
+		p.tracker.record(ship, target.provider.ID, requestedModel, nil, result.retries, true)
+		writeErr(w, http.StatusServiceUnavailable, result.err.Error())
+		return
+	case unaryExecutionStageRequestCanceled:
+		p.tracker.record(ship, target.provider.ID, requestedModel, nil, result.retries, true)
+		return
+	case unaryExecutionStageRetryWait:
+		p.tracker.record(ship, target.provider.ID, requestedModel, nil, result.retries, true)
+		writeErr(w, http.StatusServiceUnavailable, result.err.Error())
+		return
+	case unaryExecutionStageTargetError:
+		p.tracker.record(ship, target.provider.ID, requestedModel, nil, result.retries, true)
+		if strat != nil {
+			p.recordStrategyMetrics(strat, target.model, time.Since(startTime), 0, result.err)
+			p.checkCircuitBreaker(strat, target.model)
+		}
+		writeProviderError(w, result.providerErr)
+		return
+	case unaryExecutionStageProviderError:
+		p.tracker.record(ship, target.provider.ID, requestedModel, nil, result.retries, true)
+		if strat != nil {
+			p.recordStrategyMetrics(strat, target.model, time.Since(startTime), 0, result.err)
+			p.checkCircuitBreaker(strat, target.model)
+		}
+		writeProviderError(w, result.providerErr)
+		return
+	case unaryExecutionStageRetryBudgetExhausted:
+		p.tracker.record(ship, target.provider.ID, requestedModel, nil, result.retries, true)
+		if strat != nil {
+			p.recordStrategyMetrics(strat, target.model, time.Since(startTime), 0, fmt.Errorf("retry budget exhausted"))
+			p.checkCircuitBreaker(strat, target.model)
+		}
+		writeErr(w, http.StatusBadGateway, fmt.Sprintf("upstream %s: retry budget exhausted", target.provider.ID))
+		return
+	case unaryExecutionStageSuccess:
+		responseBody, encodeErr := encodeOpenAIChatResponse(result.response)
 		if encodeErr != nil {
-			p.tracker.record(ship, prov.ID, requestedModel, nil, retries, true)
+			p.tracker.record(ship, target.provider.ID, requestedModel, nil, result.retries, true)
 			writeErr(w, http.StatusBadGateway, "encode backend response: "+encodeErr.Error())
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(responseBody)
-		usage := &Usage{PromptTokens: response.Usage.InputTokens, CompletionTokens: response.Usage.OutputTokens}
-		p.tracker.record(ship, prov.ID, requestedModel, usage, retries, false)
-		if strat := p.getStrategyForModel(requestedModel); strat != nil {
-			tokens := response.Usage.TotalTokens
+		usage := &Usage{PromptTokens: result.response.Usage.InputTokens, CompletionTokens: result.response.Usage.OutputTokens}
+		p.tracker.record(ship, target.provider.ID, requestedModel, usage, result.retries, false)
+		if strat != nil {
+			tokens := result.response.Usage.TotalTokens
 			if tokens == 0 {
-				tokens = response.Usage.InputTokens + response.Usage.OutputTokens
+				tokens = result.response.Usage.InputTokens + result.response.Usage.OutputTokens
 			}
-			p.recordStrategyMetrics(strat, model, time.Since(startTime), int(tokens), nil)
-			p.checkCircuitBreaker(strat, model)
+			p.recordStrategyMetrics(strat, target.model, time.Since(startTime), int(tokens), nil)
+			p.checkCircuitBreaker(strat, target.model)
 		}
 		return
+	default:
+		p.tracker.record(ship, target.provider.ID, requestedModel, nil, result.retries, true)
+		writeErr(w, http.StatusBadGateway, "unhandled unary backend execution result")
+		return
 	}
-	p.tracker.record(ship, prov.ID, requestedModel, nil, retries, true)
-	if strat := p.getStrategyForModel(requestedModel); strat != nil {
-		p.recordStrategyMetrics(strat, model, time.Since(startTime), 0, fmt.Errorf("retry budget exhausted"))
-		p.checkCircuitBreaker(strat, model)
-	}
-	writeErr(w, http.StatusBadGateway, fmt.Sprintf("upstream %s: retry budget exhausted", prov.ID))
-}
-
-func providerRetryDelay(prov *Provider, providerErr ProviderError) time.Duration {
-	if providerErr.RetryAfter > 0 {
-		return providerErr.RetryAfter
-	}
-	return time.Duration(prov.RetryDelayMS) * time.Millisecond
 }
 
 func (p *Proxy) strategyModelContextLimit(strat *StrategyState, modelID string) int {
@@ -378,4 +366,11 @@ func writeProviderError(w http.ResponseWriter, providerErr ProviderError) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": errorBody})
+}
+
+func providerRetryDelay(prov *Provider, providerErr ProviderError) time.Duration {
+	if providerErr.RetryAfter > 0 {
+		return providerErr.RetryAfter
+	}
+	return time.Duration(prov.RetryDelayMS) * time.Millisecond
 }
