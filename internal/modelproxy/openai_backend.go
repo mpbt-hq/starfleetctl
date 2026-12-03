@@ -426,6 +426,31 @@ func parseOpenAIRetryAfter(value string) time.Duration {
 	return 0
 }
 
+func normalizeOpenAIStreamError(message, providerType, code string) ProviderError {
+	kind := ProviderErrorProtocol
+	retryable := false
+	switch providerType {
+	case "rate_limit_error":
+		kind, retryable = ProviderErrorRateLimited, true
+	case "server_error":
+		kind, retryable = ProviderErrorUnavailable, true
+	case "timeout_error":
+		kind, retryable = ProviderErrorTimeout, true
+	case "authentication_error", "permission_error":
+		kind = ProviderErrorAuthentication
+	case "invalid_request_error":
+		kind = ProviderErrorInvalidRequest
+	}
+	metadata := make(map[string]string)
+	if providerType != "" {
+		metadata["provider_type"] = providerType
+	}
+	if code != "" {
+		metadata["provider_code"] = code
+	}
+	return ProviderError{Kind: kind, Message: message, Retryable: retryable, Metadata: metadata}
+}
+
 // Stream opens an OpenAI-compatible SSE completion. HTTP/setup errors are
 // returned synchronously; subsequent provider and transport failures are
 // delivered as terminal StreamFailed events.
@@ -571,10 +596,7 @@ func (s *openAIEventStream) decodeFrame(data string) (StreamEvent, bool) {
 	if chunk.Error != nil {
 		s.pending = nil
 		s.terminal = true
-		return StreamFailed{Error: ProviderError{
-			Kind: ProviderErrorProtocol, Message: chunk.Error.Message,
-			Metadata: map[string]string{"provider_type": chunk.Error.Type, "provider_code": chunk.Error.Code},
-		}}, true
+		return StreamFailed{Error: normalizeOpenAIStreamError(chunk.Error.Message, chunk.Error.Type, chunk.Error.Code)}, true
 	}
 	if !s.started && (chunk.ID != "" || chunk.Model != "") {
 		s.started = true
