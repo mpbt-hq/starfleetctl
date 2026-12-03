@@ -136,10 +136,11 @@ type ToolDefinition struct {
 
 // ToolCall is a normalized tool invocation returned by a backend.
 type ToolCall struct {
-	ID         string
-	Name       string
-	Arguments  string
-	Extensions ExtensionBag
+	ID                 string
+	Name               string
+	Arguments          string
+	Extensions         ExtensionBag
+	FunctionExtensions ExtensionBag
 }
 
 // GenerationOptions contains provider-neutral generation controls.
@@ -208,6 +209,7 @@ type TokenUsage struct {
 	InputTokens  int64
 	OutputTokens int64
 	TotalTokens  int64
+	Extensions   ExtensionBag
 }
 
 // ProviderErrorKind classifies a normalized provider failure.
@@ -302,6 +304,7 @@ func (StreamStarted) IsStreamEvent() {}
 type StreamContentDelta struct {
 	Index      int
 	Part       ResponsePart
+	Logprobs   any
 	Extensions ExtensionBag
 	Frame      StreamFrameMetadata
 }
@@ -311,13 +314,15 @@ func (StreamContentDelta) IsStreamEvent() {}
 // StreamToolCallDelta carries an incremental tool-call update. Index is the
 // tool-call index within ChoiceIndex.
 type StreamToolCallDelta struct {
-	Index           int
-	ChoiceIndex     int
-	ID              string
-	Name            string
-	ArgumentsDelta  string
-	Extensions      ExtensionBag
-	Frame           StreamFrameMetadata
+	Index              int
+	ChoiceIndex        int
+	ID                 string
+	Name               string
+	ArgumentsDelta     string
+	FunctionExtensions ExtensionBag
+	Logprobs            any
+	Extensions         ExtensionBag
+	Frame              StreamFrameMetadata
 }
 
 func (StreamToolCallDelta) IsStreamEvent() {}
@@ -352,6 +357,7 @@ func (StreamFailed) IsStreamEvent() {}
 type StreamChoiceCompletion struct {
 	Index        int
 	FinishReason string
+	Logprobs     any
 	Extensions   ExtensionBag
 }
 
