@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -441,4 +442,189 @@ func (b *Bus) PostExternal(source, externalID, from, target, msgType, replyTo, t
 		return "", err
 	}
 	return rec.CommsID, nil
+}
+
+
+// ExternalMessageEvidence is a read-only view of the Comms import/delivery
+// state for one externally sourced message. Seen means the Comms client
+// acknowledged the inbox item; it is not evidence that a model responded or
+// that work completed.
+type ExternalMessageEvidence struct {
+	Found     bool   `json:"found"`
+	CommsID    string `json:"comms_id,omitempty"`
+	ImportedAt string `json:"imported_at,omitempty"`
+	State      string `json:"journal_state,omitempty"`
+	Published bool   `json:"published_to_inbox"`
+	Pending   bool   `json:"recipient_pending"`
+	Seen      bool   `json:"comms_seen"`
+}
+
+// evidenceDirectory checks a directory without following a symlink.
+func evidenceDirectory(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("comms: evidence path %s is not a regular directory", path)
+	}
+	return true, nil
+}
+
+// openEvidenceFile opens a regular file and verifies that it was not replaced
+// by a symlink between Lstat and Open.
+func openEvidenceFile(path string) (*os.File, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("comms: evidence path %s is not a regular file", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	openedInfo, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !openedInfo.Mode().IsRegular() || !os.SameFile(info, openedInfo) {
+		f.Close()
+		return nil, fmt.Errorf("comms: evidence path %s changed while opening", path)
+	}
+	return f, nil
+}
+
+// evidenceFileExists checks for a regular file without following a symlink.
+func evidenceFileExists(path string) (bool, error) {
+	f, err := openEvidenceFile(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := f.Close(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ExternalDeliveryEvidence reads the durable external journal and target
+// inbox state without taking the Comms writer lock or changing any files.
+// Journal writes use temp-file + atomic rename, so readers see either the
+// previous complete record or the next complete record. Symlinked evidence
+// paths are rejected rather than followed or treated as publication/ack.
+func (b *Bus) ExternalDeliveryEvidence(source, externalID, target string) (ExternalMessageEvidence, error) {
+	path, err := externalRecordPath(b, source, externalID)
+	if err != nil {
+		return ExternalMessageEvidence{}, err
+	}
+	for _, dir := range []string{
+		filepath.Join(b.Root, ".starfleet-ai"),
+		filepath.Join(b.Root, ".starfleet-ai", "var"),
+	} {
+		if _, err := evidenceDirectory(dir); err != nil {
+			return ExternalMessageEvidence{}, err
+		}
+	}
+	busDirExists, err := evidenceDirectory(b.BusDir)
+	if err != nil {
+		return ExternalMessageEvidence{}, err
+	}
+	if !busDirExists {
+		return ExternalMessageEvidence{}, nil
+	}
+	externalDirExists, err := evidenceDirectory(filepath.Dir(path))
+	if err != nil {
+		return ExternalMessageEvidence{}, err
+	}
+	if !externalDirExists {
+		return ExternalMessageEvidence{}, nil
+	}
+	f, err := openEvidenceFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ExternalMessageEvidence{}, nil
+		}
+		return ExternalMessageEvidence{}, err
+	}
+	data, readErr := io.ReadAll(f)
+	closeErr := f.Close()
+	if readErr != nil {
+		return ExternalMessageEvidence{}, readErr
+	}
+	if closeErr != nil {
+		return ExternalMessageEvidence{}, closeErr
+	}
+	var rec externalRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return ExternalMessageEvidence{}, fmt.Errorf("comms: decode external record: %w", err)
+	}
+	if rec.Source != source || rec.ExternalID != externalID {
+		return ExternalMessageEvidence{}, fmt.Errorf("comms: external record key mismatch")
+	}
+	evidence := ExternalMessageEvidence{Found: true, CommsID: rec.CommsID, ImportedAt: rec.CreatedAt, State: string(rec.State)}
+	for _, recipient := range rec.Recipients {
+		if recipient.Ship != target {
+			continue
+		}
+		evidence.Published = recipient.State == externalRecipientPublished
+		evidence.Pending = recipient.State == externalRecipientPending
+		break
+	}
+	if rec.CommsID == "" || target == "" {
+		return evidence, nil
+	}
+	msgDirExists, err := evidenceDirectory(b.MsgDir)
+	if err != nil {
+		return ExternalMessageEvidence{}, err
+	}
+	if !msgDirExists {
+		return evidence, nil
+	}
+	targetDir := filepath.Join(b.MsgDir, fsafe(target))
+	targetDirExists, err := evidenceDirectory(targetDir)
+	if err != nil {
+		return ExternalMessageEvidence{}, err
+	}
+	if !targetDirExists {
+		return evidence, nil
+	}
+	id := fsafe(rec.CommsID)
+	seenDir := filepath.Join(targetDir, "seen")
+	unseenDir := filepath.Join(targetDir, "unseen")
+	seenDirExists, err := evidenceDirectory(seenDir)
+	if err != nil {
+		return ExternalMessageEvidence{}, err
+	}
+	unseenDirExists, err := evidenceDirectory(unseenDir)
+	if err != nil {
+		return ExternalMessageEvidence{}, err
+	}
+	if seenDirExists {
+		evidence.Seen, err = evidenceFileExists(filepath.Join(seenDir, id+".json"))
+		if err != nil {
+			return ExternalMessageEvidence{}, err
+		}
+		if evidence.Seen {
+			evidence.Published = true
+			return evidence, nil
+		}
+	}
+	if unseenDirExists {
+		published, err := evidenceFileExists(filepath.Join(unseenDir, id+".json"))
+		if err != nil {
+			return ExternalMessageEvidence{}, err
+		}
+		if published {
+			evidence.Published = true
+		}
+	}
+	return evidence, nil
 }
