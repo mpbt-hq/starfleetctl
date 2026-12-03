@@ -173,6 +173,31 @@ func TestForwardChatStreamBackendRetriesRetryableHTTPNotFound(t *testing.T) {
 	}
 }
 
+func TestForwardChatStreamBackendRespectsZeroRetryBudgetAndRecordsSetupSaturation(t *testing.T) {
+	backend := &scriptedStreamBackend{
+		streamErrors: []error{ProviderError{
+			Kind: ProviderErrorRateLimited, Message: "rate limit", Retryable: true,
+			RetryAfter: 2 * time.Second,
+		}},
+	}
+	provider := &Provider{ID: "test", MaxRetries: 0}
+	proxy := newStreamTestProxy(backend, provider)
+	body := "{\"model\":\"test/model\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+	recorder := runStreamTestRequest(proxy, provider, body)
+	if backend.calls != 1 {
+		t.Fatalf("stream attempts = %d, want one when MaxRetries is zero", backend.calls)
+	}
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429: %s", recorder.Code, recorder.Body.String())
+	}
+	proxy.satMu.Lock()
+	state := proxy.sat[provider.ID]
+	proxy.satMu.Unlock()
+	if state == nil || state.retryAfter != 2*time.Second {
+		t.Fatalf("saturation state = %+v, want 2s cooldown", state)
+	}
+}
+
 func TestWriteBackendStreamToolCallPreservesExtensionsAndFrame(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	headersWritten := false
