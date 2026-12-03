@@ -142,7 +142,7 @@ type Provider struct {
 type HealthConfig struct {
 	// Interval is how often the background check runs. Zero disables it.
 	Interval time.Duration
-	// Timeout is the per-probe HTTP timeout. Default 30s.
+	// Timeout is the per-probe timeout. Default 30s.
 	Timeout time.Duration
 	// Parallel is the number of concurrent probes. Default 4.
 	Parallel int
