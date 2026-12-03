@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -195,9 +196,32 @@ func TestProxyModelInfoAndModelSetShareOneCatalogSnapshot(t *testing.T) {
 	}
 }
 
-func TestProviderHTTPStatusMapsBackendFaultToBadRequest(t *testing.T) {
-	if got := providerHTTPStatus(ProviderError{Kind: ProviderErrorBackendFault}); got != http.StatusBadRequest {
-		t.Fatalf("providerHTTPStatus(backend fault) = %d, want %d", got, http.StatusBadRequest)
+func TestBackendForProviderFailsClosedOnInitializationError(t *testing.T) {
+	provider := &Provider{ID: "broken", BaseURL: "%"}
+	proxy := &Proxy{backends: NewBackendRegistry([]Provider{*provider})}
+
+	backend, err := proxy.backendForProvider(provider)
+	if backend != nil {
+		t.Fatalf("backend = %T, want nil", backend)
+	}
+	providerErr, ok := IsProviderError(err)
+	if !ok || providerErr.Kind != ProviderErrorInternal {
+		t.Fatalf("backend error = %v, want normalized internal provider error", err)
+	}
+	if !strings.Contains(providerErr.Message, "backend initialization failed") {
+		t.Fatalf("backend error = %q, want initialization diagnostic", providerErr.Message)
+	}
+}
+
+func TestBackendForProviderRejectsMissingAdapter(t *testing.T) {
+	proxy := &Proxy{backends: NewBackendRegistry(nil)}
+	backend, err := proxy.backendForProvider(&Provider{ID: "missing"})
+	if backend != nil {
+		t.Fatalf("backend = %T, want nil", backend)
+	}
+	providerErr, ok := IsProviderError(err)
+	if !ok || providerErr.Kind != ProviderErrorInternal || !strings.Contains(providerErr.Message, "no backend adapter") {
+		t.Fatalf("backend error = %v, want normalized missing-adapter diagnostic", err)
 	}
 }
 

@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -42,9 +41,9 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 		if !p.waitForSaturationGate(r.Context(), prov.ID) {
 			return r.Context().Err()
 		}
-		backend := p.backends.Get(prov.ID)
-		if backend == nil {
-			return fmt.Errorf("provider %s has no backend adapter", prov.ID)
+		backend, backendErr := p.backendForProvider(prov)
+		if backendErr != nil {
+			return backendErr
 		}
 		strategyAvailable := p.getStrategyForModel(requestedModel) != nil
 		maxAttempts := prov.MaxRetries + 1

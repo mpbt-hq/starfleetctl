@@ -4,9 +4,7 @@
 package modelproxy
 
 import (
-	"encoding/json"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -118,9 +116,9 @@ type Provider struct {
 	// headers after the connection is established. If set, overrides the default
 	// (30s for all providers). This is useful for slow upstream providers.
 	ResponseHeaderTimeout time.Duration
-	// Type is the provider class, driving upstream-specific request
-	// handling. Empty = generic OpenAI-compatible. See
-	// Provider.applyUpstreamHeaders for the known types.
+	// Type is the provider class, driving upstream-specific request handling.
+	// Empty = generic OpenAI-compatible; OpenCode Zen translation is implemented
+	// by its backend adapter.
 	Type string
 	// UserAgent overrides the upstream request's User-Agent header
 	// (type-dependent; mainly for "opencode-zen").
@@ -413,124 +411,4 @@ func (p *Provider) forcedModelCaps() []string {
 		return defaultGroqCapabilities
 	}
 	return nil
-}
-
-// defaultOpenCodeZenUserAgent is the request User-Agent OpenCode Zen expects
-// of its official client. The free-tier gate matches it against the official
-// pattern "opencode/<version> ... ai-sdk/provider-utils/<version>" - a bare
-// "opencode/<version>" (no ai-sdk token) is rejected, so keep the ai-sdk
-// token. It satisfies the gate while allowing a provider-level user_agent
-// override.
-const defaultOpenCodeZenUserAgent = "opencode/1.18.30 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14"
-
-// applyUpstreamHeaders sets any provider-class-specific headers on an
-// outgoing upstream request. from is the client's original request (may be
-// nil, e.g. the health check has no client). Known types:
-//
-//	opencode-zen — OpenCode Zen. Its free tier only accepts requests that are
-//	indistinguishable from the official opencode client: it validates the
-//	User-Agent and requires the x-opencode-* identity headers the client
-//	sends. Verified against the live gateway:
-//	- UA must start with "opencode/" AND contain "ai-sdk/provider-utils/";
-//	  a bare "opencode/<version>" (no ai-sdk token) -> HTTP 403
-//	  FreeTierError, as does a non-opencode UA (e.g. "curl/8.0") or no UA.
-//	- BOTH x-opencode-session and x-opencode-session-id are required and must
-//	  carry the SAME value; either one alone -> HTTP 403. Extra identity
-//	  headers (client/project/request) are optional.
-//	The @ai-sdk/openai-compatible client ships its real, per-conversation
-//	session id in x-opencode-session / x-opencode-session-id (and as
-//	X-Session-Id) — forward the same value verbatim under BOTH spellings so
-//	Zen's per-session prefix cache hits across turns. A session the client
-//	did not provide is NOT synthesized here: Zen's free tier rejects
-//	fabricated session ids. The request id is likewise NOT synthesized: Zen
-//	validates the x-opencode-request format when present, and a fabricated
-//	"msg_"+hex value is rejected with HTTP 403 FreeTierError. The official
-//	client omits the header entirely, so forwarding the client's value
-//	verbatim (and sending nothing when absent) is both correct and faithful.
-//	Measured against the live gateway 2026-10-15.
-//
-// Add new cases here as further per-provider requirements arise.
-func (p *Provider) applyUpstreamHeaders(up *http.Request, from *http.Request) {
-	zen := p.Type == typeOpenCodeZen || strings.HasPrefix(p.ID, "zen-")
-	if !zen {
-		return
-	}
-	// User-Agent: forward the client's opencode UA verbatim when it is the
-	// full official-client UA (opencode/<version> plus the ai-sdk token the
-	// free-tier gate also matches on), otherwise use the override/default.
-	ua := headerFrom(from, "User-Agent")
-	switch {
-	case ua != "" && strings.HasPrefix(ua, "opencode/") && strings.Contains(ua, "ai-sdk/"):
-		up.Header.Set("User-Agent", ua)
-	case p.UserAgent != "":
-		up.Header.Set("User-Agent", p.UserAgent)
-	default:
-		up.Header.Set("User-Agent", defaultOpenCodeZenUserAgent)
-	}
-	// Session: the gate requires x-opencode-session AND x-opencode-session-id
-	// to be present and equal. Take whichever spelling the client supplied
-	// (they carry the same value) and set both. Never fabricate one.
-	sess := headerFrom(from, "x-opencode-session-id")
-	if sess == "" {
-		sess = headerFrom(from, "x-opencode-session")
-	}
-	if sess == "" {
-		sess = headerFrom(from, "X-Session-Id")
-	}
-	if sess != "" {
-		up.Header.Set("x-opencode-session", sess)
-		up.Header.Set("x-opencode-session-id", sess)
-	}
-	if v := headerFrom(from, "x-opencode-client"); v != "" {
-		up.Header.Set("x-opencode-client", v)
-	} else {
-		up.Header.Set("x-opencode-client", "cli")
-	}
-	if v := headerFrom(from, "x-opencode-project"); v != "" {
-		up.Header.Set("x-opencode-project", v)
-	} else {
-		up.Header.Set("x-opencode-project", "global")
-	}
-	// Request id: forward the client's value verbatim when present, otherwise
-	// send nothing. Never synthesize one (see the format note above).
-	if v := headerFrom(from, "x-opencode-request"); v != "" {
-		up.Header.Set("x-opencode-request", v)
-	}
-}
-
-// headerFrom reads a header from the client request, tolerating a nil
-// request (health-check probes have no client request).
-func headerFrom(r *http.Request, key string) string {
-	if r == nil {
-		return ""
-	}
-	return r.Header.Get(key)
-}
-
-// zenToolsRequired is the list of real opencode tool names that satisfy Zen's body gate.
-// Zen's free tier requires ≥4 real opencode tools in the request body.
-var zenToolsRequired = []map[string]any{
-	{"type": "function", "function": map[string]any{"name": "bash", "description": "Run bash commands", "parameters": map[string]any{"type": "object", "properties": map[string]any{"command": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}}, "required": []string{"command"}}}},
-	{"type": "function", "function": map[string]any{"name": "read", "description": "Read file", "parameters": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}, "required": []string{"path"}}}},
-	{"type": "function", "function": map[string]any{"name": "write", "description": "Write file", "parameters": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}}, "required": []string{"path", "content"}}}},
-	{"type": "function", "function": map[string]any{"name": "edit", "description": "Edit file", "parameters": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}, "old_string": map[string]any{"type": "string"}, "new_string": map[string]any{"type": "string"}}, "required": []string{"path", "old_string", "new_string"}}}},
-	{"type": "function", "function": map[string]any{"name": "glob", "description": "Glob files", "parameters": map[string]any{"type": "object", "properties": map[string]any{"pattern": map[string]any{"type": "string"}}, "required": []string{"pattern"}}}},
-}
-
-// ensureZenTools injects the required tools array for Zen's body gate if missing.
-// Zen's free tier requires ≥4 real opencode tools in the request body.
-func ensureZenTools(payload []byte) ([]byte, error) {
-	var m map[string]any
-	if err := json.Unmarshal(payload, &m); err != nil {
-		return payload, err
-	}
-	// Only inject if tools array is missing or has fewer than 4 tools
-	if tools, ok := m["tools"]; ok {
-		if arr, ok := tools.([]any); ok && len(arr) >= 4 {
-			return payload, nil // Already has enough tools
-		}
-	}
-	m["tools"] = zenToolsRequired
-	m["tool_choice"] = "auto"
-	return json.Marshal(m)
 }
