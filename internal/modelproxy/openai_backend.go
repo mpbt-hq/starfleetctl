@@ -403,7 +403,7 @@ func readProviderHTTPError(resp *http.Response) error {
 	}
 	providerErr := ProviderError{
 		Kind: kind, Message: message, Retryable: retryable,
-		RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")), Metadata: metadata,
+		RetryAfter: parseOpenAIRetryAfter(resp.Header.Get("Retry-After")), Metadata: metadata,
 	}
 	if readErr != nil {
 		providerErr.Cause = readErr
@@ -411,7 +411,7 @@ func readProviderHTTPError(resp *http.Response) error {
 	return providerErr
 }
 
-func parseRetryAfter(value string) time.Duration {
+func parseOpenAIRetryAfter(value string) time.Duration {
 	if value == "" {
 		return 0
 	}
