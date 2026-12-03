@@ -810,11 +810,8 @@ func StopShip(root string, id string) error {
 // requires an explicit positive acknowledgement. A successful write alone is
 // not proof that the supervisor processed the request.
 func RestartShip(root, shipID, model string) error {
-	if model != "" {
-		if err := validateModelAvailable(root, model); err != nil {
-			return fmt.Errorf("model validation failed: %w", err)
-		}
-	}
+	// The supervisor validates and prepares the replacement before stopping the
+	// current child. Keep catalog discovery there so restart uses one snapshot.
 	command := "RESTART"
 	if model != "" {
 		command += " model=" + model
@@ -1455,12 +1452,21 @@ func validateModelAvailableWithCatalog(mpCfg *modelproxy.Config, catalog *modelp
 	if model == "" {
 		return nil
 	}
+	if mpCfg == nil {
+		return errors.New("model-proxy config unavailable")
+	}
 	provider, available := mpCfg.FindProviderForModelInCatalog(model, catalog)
 	if provider == "" {
+		var discoveryFailures []string
+		for _, configured := range mpCfg.Providers {
+			if discoveryErr := mpCfg.ProviderErrorFromCatalog(catalog, configured.ID); discoveryErr != nil {
+				discoveryFailures = append(discoveryFailures, fmt.Sprintf("%s: %v", configured.ID, discoveryErr))
+			}
+		}
+		if len(discoveryFailures) > 0 {
+			return fmt.Errorf("could not verify model %q because provider catalog discovery failed: %s", model, strings.Join(discoveryFailures, "; "))
+		}
 		return fmt.Errorf("model %q not served by any configured model-proxy provider — opencode will fall back to default", model)
-	}
-	if available == nil {
-		return fmt.Errorf("could not query models from provider %q", provider)
 	}
 	baseModel := model
 	if i := strings.IndexByte(model, '/'); i >= 0 {

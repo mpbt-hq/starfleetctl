@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/metux/starfleetctl/internal/modelproxy"
 	"github.com/metux/starfleetctl/internal/shipnames"
 )
 
@@ -381,5 +382,32 @@ func TestTransferShipReservationToRunner(t *testing.T) {
 	pid, err := strconv.Atoi(fields[0])
 	if err != nil || pid != runnerPID {
 		t.Fatalf("reservation PID = %d, want runner PID %d", pid, runnerPID)
+	}
+}
+
+func TestValidateModelAvailableWithCatalogReportsDiscoveryFailure(t *testing.T) {
+	cfg := &modelproxy.Config{
+		Providers: []modelproxy.Provider{{
+			ID: "broken", BaseURL: "%", Direct: true,
+		}},
+	}
+	catalog := cfg.LoadProviderCatalog()
+	err := validateModelAvailableWithCatalog(cfg, catalog, "model-x")
+	if err == nil {
+		t.Fatal("expected provider catalog discovery error")
+	}
+	if !strings.Contains(err.Error(), "catalog discovery failed") ||
+		!strings.Contains(err.Error(), "broken") {
+		t.Fatalf("error = %q, want the failing provider's discovery error", err)
+	}
+	if strings.Contains(err.Error(), "not served by any configured") {
+		t.Fatalf("discovery failure was misreported as a missing model: %v", err)
+	}
+}
+
+func TestRestartShipDefersModelValidationToSupervisor(t *testing.T) {
+	err := RestartShip(t.TempDir(), "TestShip", "provider/model")
+	if err == nil || !strings.Contains(err.Error(), "no in-PTY restart supervisor") {
+		t.Fatalf("RestartShip error = %v, want unsupported-supervisor diagnostic before catalog lookup", err)
 	}
 }
