@@ -237,6 +237,7 @@ type ProviderError struct {
 	RetryAfter time.Duration
 	Cause      error
 	Metadata   map[string]string
+	Extensions ExtensionBag
 }
 
 func (e ProviderError) Error() string {
