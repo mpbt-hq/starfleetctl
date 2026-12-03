@@ -2183,8 +2183,16 @@ func (s *Server) apiModels(w http.ResponseWriter, r *http.Request) {
 	freeOnly := r.URL.Query().Get("free_only") == "true"
 	providerID := r.URL.Query().Get("provider")
 
-	// Get unified model list from modelproxy (includes both proxied and direct providers)
-	infos := modelproxy.ProxyModelInfos(s.Root)
+	// Load one provider catalog snapshot for both the advertised model list
+	// and the served-model filter below. This avoids duplicate upstream lookups
+	// and keeps the dropdown's availability decision internally consistent.
+	mpCfg, err := modelproxy.Load(s.Root)
+	if err != nil || len(mpCfg.Providers) == 0 {
+		writeErr(w, 503, "no model proxy configuration or failed to load models")
+		return
+	}
+	catalog := mpCfg.LoadProviderCatalog()
+	infos := mpCfg.ModelInfosFromCatalog(catalog)
 	if infos == nil {
 		writeErr(w, 503, "no model proxy configuration or failed to load models")
 		return
@@ -2238,7 +2246,7 @@ func (s *Server) apiModels(w http.ResponseWriter, r *http.Request) {
 			models[i].Health = &mh
 		}
 	}
-	writeJSON(w, filterAvailableModels(s.Root, models))
+	writeJSON(w, filterAvailableModelsWithCatalog(mpCfg, catalog, models))
 }
 
 // apiModelCheck runs a model health check and persists the state.
@@ -2286,54 +2294,43 @@ func filterAvailableModels(root string, models []modelEntry) []modelEntry {
 	if err != nil || len(mpCfg.Providers) == 0 {
 		return models
 	}
+	return filterAvailableModelsWithCatalog(mpCfg, mpCfg.LoadProviderCatalog(), models)
+}
+
+// filterAvailableModelsWithCatalog applies provider availability using an
+// already-loaded catalog snapshot. Discovery failures are unknown, not proof
+// that a model is unserved, so keep that provider's models in the dropdown.
+func filterAvailableModelsWithCatalog(mpCfg *modelproxy.Config, catalog *modelproxy.ProviderCatalog, models []modelEntry) []modelEntry {
+	if mpCfg == nil || len(mpCfg.Providers) == 0 || catalog == nil {
+		return models
+	}
 	proxied := make(map[string]bool, len(mpCfg.Providers))
-	for _, p := range mpCfg.Providers {
-		proxied[p.ID] = true
+	failed := make(map[string]bool)
+	available := make(map[string]modelSet, len(mpCfg.Providers))
+	for _, prov := range mpCfg.Providers {
+		proxied[prov.ID] = true
+		if mpCfg.ProviderErrorFromCatalog(catalog, prov.ID) != nil {
+			failed[prov.ID] = true
+			continue
+		}
+		available[prov.ID] = make(modelSet)
 	}
-	type providerCache struct {
-		available modelSet
-	}
-	cache := make(map[string]providerCache)
-	var availableFor func(string) modelSet
-	availableFor = func(provider string) modelSet {
-		if c, ok := cache[provider]; ok {
-			return c.available
+	for _, info := range mpCfg.ModelInfosFromCatalog(catalog) {
+		if set, ok := available[info.OwnedBy]; ok && info.ID != "" {
+			set[info.ID] = true
 		}
-		var prov *modelproxy.Provider
-		for i := range mpCfg.Providers {
-			if mpCfg.Providers[i].ID == provider {
-				prov = &mpCfg.Providers[i]
-				break
-			}
-		}
-		if prov == nil {
-			cache[provider] = providerCache{}
-			return nil
-		}
-		cfg := modelproxy.Config{ListenAddr: mpCfg.ListenAddr, Providers: mpCfg.Providers, Strategies: mpCfg.Strategies}
-		ids := cfg.ModelListFor(*prov)
-		if ids == nil {
-			cache[provider] = providerCache{}
-			return nil
-		}
-		set := make(modelSet, len(ids))
-		for _, id := range ids {
-			set[id] = true
-		}
-		cache[provider] = providerCache{available: set}
-		return set
 	}
 
 	filtered := make([]modelEntry, 0, len(models))
 	for _, m := range models {
-		if !proxied[m.Provider] {
+		if !proxied[m.Provider] || failed[m.Provider] {
 			filtered = append(filtered, m)
 			continue
 		}
-		set := availableFor(m.Provider)
-		if set == nil {
-			// Cannot determine availability — keep the model rather than
-			// risk an empty dropdown.
+		set, ok := available[m.Provider]
+		if !ok {
+			// No reliable provider catalog is available — keep the model rather
+			// than risk an empty dropdown.
 			filtered = append(filtered, m)
 			continue
 		}
@@ -2342,7 +2339,7 @@ func filterAvailableModels(root string, models []modelEntry) []modelEntry {
 			filtered = append(filtered, m)
 			continue
 		}
-		// Model is not served by the provider — drop it from the dropdown.
+		// A successful catalog omitted the model, so it is not served.
 	}
 	return filtered
 }
