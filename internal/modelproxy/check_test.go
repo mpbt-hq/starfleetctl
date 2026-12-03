@@ -5,6 +5,7 @@ package modelproxy
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -335,5 +336,37 @@ func TestHealthState_ToolCallsRoundtrip(t *testing.T) {
 	mh, _ := loaded.Get("nim-proxy/m")
 	if mh.ToolCalls == nil || *mh.ToolCalls != true {
 		t.Errorf("ToolCalls verdict lost in roundtrip: %+v", mh.ToolCalls)
+	}
+}
+
+
+func TestStatusOfErrorReadsNormalizedHTTPStatus(t *testing.T) {
+	if got := statusOfError(ProviderError{Metadata: map[string]string{"http_status": "429"}}); got != http.StatusTooManyRequests {
+		t.Fatalf("statusOfError(normalized) = %d, want %d", got, http.StatusTooManyRequests)
+	}
+	if got := statusOfError(fmt.Errorf("models: upstream HTTP 503")); got != http.StatusServiceUnavailable {
+		t.Fatalf("statusOfError(legacy) = %d, want %d", got, http.StatusServiceUnavailable)
+	}
+}
+
+func TestFetchModelsRetryUsesBackendRetryability(t *testing.T) {
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"slow down","type":"rate_limit_error"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"model-a"}]}`))
+	}))
+	defer server.Close()
+
+	ids, err := fetchModelsRetry(Provider{ID: "test", BaseURL: server.URL, MaxRetries: 1, RetryDelayMS: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || len(ids) != 1 || ids[0] != "model-a" {
+		t.Fatalf("calls=%d ids=%v, want two calls and model-a", calls, ids)
 	}
 }
