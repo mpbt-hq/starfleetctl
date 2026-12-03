@@ -169,7 +169,26 @@ export const plugin = async ({ client, $ }: any) => {
   const turnCorrelationQueue = createTurnCorrelationQueue()
   const pendingByMessage = new Map<string, { sessionID: string; eventIDs: string[]; submitted?: boolean; startSeen?: boolean; completionSeen?: boolean }>()
   const activeTurns = new Map<string, { sessionID: string; startedAt: string }>()
-  const syntheticMessageIDs = new Set<string>()
+  const syntheticMessageIDs = new Map<string, number>()
+  const SYNTHETIC_MESSAGE_ID_TTL_MS = 60 * 60 * 1000
+  const SYNTHETIC_MESSAGE_ID_MAX = 4096
+  const rememberSyntheticMessageID = (messageID: string): void => {
+    const now = Date.now()
+    for (const [id, expiresAt] of syntheticMessageIDs) {
+      if (expiresAt <= now) syntheticMessageIDs.delete(id)
+    }
+    if (!syntheticMessageIDs.has(messageID) && syntheticMessageIDs.size >= SYNTHETIC_MESSAGE_ID_MAX) {
+      const oldest = syntheticMessageIDs.keys().next()
+      if (!oldest.done) syntheticMessageIDs.delete(oldest.value)
+    }
+    syntheticMessageIDs.set(messageID, now + SYNTHETIC_MESSAGE_ID_TTL_MS)
+  }
+  const consumeSyntheticMessageID = (messageID: string): boolean => {
+    const expiresAt = syntheticMessageIDs.get(messageID)
+    if (expiresAt === undefined) return false
+    syntheticMessageIDs.delete(messageID)
+    return expiresAt > Date.now()
+  }
   let lastRuntimeObservationMS = 0
   const runtimeTimestamp = (value?: any): string => {
     if (typeof value === 'string') {
@@ -1160,7 +1179,7 @@ const logPollTimer = setInterval(async () => {
         if (!preparedOK) continue
 
         tickLog(`handoff-prompt ${formatRuntimeIdentity(RUNTIME_IDENTITY)} ship=${aid()} sid=${sessionID} message=${currentMessageID} ids=[${prepared.eventIds.join(',')}] calling=promptAsync`)
-        syntheticMessageIDs.add(currentMessageID)
+        rememberSyntheticMessageID(currentMessageID)
         try {
           const res = await withTimeout(client.session.promptAsync({
             path: { id: sessionID },
@@ -1186,7 +1205,6 @@ const logPollTimer = setInterval(async () => {
               tickLog(`handoff-submitted ship=${aid()} sid=${sessionID} message=${currentMessageID} ids=[${prepared.eventIds.join(',')}]`)
             }
           } else {
-            syntheticMessageIDs.delete(currentMessageID)
             for (const id of prepared.eventIds) {
               const event = batchEvents.find((entry: any) => entry.id === id)
               if (event?.lifecycle) transitionEvent(id, 'failed', sessionID, currentMessageID, String(resErr).slice(0, 512))
@@ -1204,7 +1222,6 @@ const logPollTimer = setInterval(async () => {
             tickLog(`handoff-fail ship=${aid()} sid=${sessionID} ids=[${prepared.eventIds.join(',')}] promptError=${JSON.stringify(resErr).slice(0, 180)}`)
           }
         } catch (e) {
-          syntheticMessageIDs.delete(currentMessageID)
           for (const id of prepared.eventIds) {
             const event = batchEvents.find((entry: any) => entry.id === id)
             if (event?.lifecycle) transitionEvent(id, 'failed', sessionID, currentMessageID, String(e).slice(0, 512))
@@ -1255,8 +1272,7 @@ const logPollTimer = setInterval(async () => {
       const messageID = typeof output?.message?.id === 'string' ? output.message.id : ''
       if (!sessionID || !messageID) return
       currentSessionID = sessionID
-      if (syntheticMessageIDs.has(messageID)) {
-        syntheticMessageIDs.delete(messageID)
+      if (consumeSyntheticMessageID(messageID)) {
         const correlation = pendingByMessage.get(messageID)
         if (correlation) turnCorrelationQueue.capture(sessionID, messageID, { kind: 'synthetic', eventIDs: correlation.eventIDs })
         return
