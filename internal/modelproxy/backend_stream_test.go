@@ -73,7 +73,7 @@ func newStreamTestProxy(backend Backend, provider *Provider) *Proxy {
 		logger:   log.New(io.Discard, "", 0),
 		tracker:  newShipTracker(),
 		sat:      make(map[string]*saturationState),
-		backends: map[string]Backend{provider.ID: backend},
+		backends: testBackendRegistry(map[string]Backend{provider.ID: backend}),
 	}
 }
 

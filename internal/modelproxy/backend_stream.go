@@ -42,7 +42,7 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 		if !p.waitForSaturationGate(r.Context(), prov.ID) {
 			return r.Context().Err()
 		}
-		backend := p.backends[prov.ID]
+		backend := p.backends.Get(prov.ID)
 		if backend == nil {
 			return fmt.Errorf("provider %s has no backend adapter", prov.ID)
 		}

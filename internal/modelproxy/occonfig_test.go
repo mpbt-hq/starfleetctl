@@ -5,6 +5,7 @@ package modelproxy
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -126,5 +127,51 @@ func TestProviderCatalogConcurrencyIsBounded(t *testing.T) {
 	}
 	if gotMaxActive < 2 {
 		t.Fatalf("provider lookups did not run concurrently: max active %d", gotMaxActive)
+	}
+}
+
+func TestProviderCatalogSnapshotPreservesErrorsAndProviderOwnership(t *testing.T) {
+	lookupErr := errors.New("provider catalog unavailable")
+	cfg := &Config{Providers: []Provider{{ID: "nim-proxy"}}}
+	catalog := &ProviderCatalog{
+		infos: [][]ModelInfo{{{ID: "nvidia/model-x"}}},
+		errs:  []error{lookupErr},
+	}
+	infos := cfg.ModelInfosFromCatalog(catalog)
+	if len(infos) != 1 || infos[0].OwnedBy != "nim-proxy" {
+		t.Fatalf("model infos = %#v, want provider ownership attached", infos)
+	}
+	if got := cfg.ProviderErrorFromCatalog(catalog, "nim-proxy"); got != lookupErr {
+		t.Fatalf("provider error = %v, want original error", got)
+	}
+}
+
+func TestLoadProviderCatalogPreservesLocalProxyDiscoveryErrors(t *testing.T) {
+	cfg := &Config{Providers: []Provider{{ID: "broken", BaseURL: "%"}}}
+	cfg.backendRegistry = NewBackendRegistry(cfg.Providers)
+	proxy := New(cfg)
+	server := httptest.NewServer(proxy.Handler())
+	defer server.Close()
+	cfg.ListenAddr = strings.TrimPrefix(server.URL, "http://")
+
+	catalog := cfg.LoadProviderCatalog()
+	if err := cfg.ProviderErrorFromCatalog(catalog, "broken"); err == nil {
+		t.Fatal("local proxy empty model list hid the provider discovery error")
+	}
+	if infos := cfg.ModelInfosFromCatalog(catalog); len(infos) != 0 {
+		t.Fatalf("model infos = %#v, want no models from the failed provider", infos)
+	}
+}
+
+func TestModelEntryForDoesNotMutateCatalogCapabilities(t *testing.T) {
+	caps := make([]string, 1, 3)
+	caps[0] = "vision-in"
+	info := ModelInfo{ID: "model-a", Caps: caps}
+	entry := modelEntryFor(info, []string{"toolcall"})
+	if entry["tool_call"] != true {
+		t.Fatalf("forced tool-call capability missing: %#v", entry)
+	}
+	if caps[:2][1] != "" {
+		t.Fatalf("catalog capabilities were mutated by modelEntryFor: %#v", caps[:2])
 	}
 }
