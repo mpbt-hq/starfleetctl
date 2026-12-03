@@ -284,7 +284,7 @@ func TestOpenAIBackendHonorsRequestCancellation(t *testing.T) {
 
 func TestOpenCodeZenBackendAppliesIdentityAndToolGate(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("User-Agent"); got != "opencode/1.2.3 ai-sdk/5.0" {
+		if got := r.Header.Get("User-Agent"); got != "opencode/1.2.3 ai-sdk/provider-utils/4.0.23" {
 			t.Errorf("User-Agent = %q", got)
 		}
 		if r.Header.Get("x-opencode-session") != "session-1" || r.Header.Get("x-opencode-session-id") != "session-1" {
@@ -318,7 +318,7 @@ func TestOpenCodeZenBackendAppliesIdentityAndToolGate(t *testing.T) {
 		Model: "model-a",
 		Messages: []BackendMessage{{Role: "user", Parts: []InputPart{{Kind: PartText, Text: "hello"}}}},
 		Metadata: map[string]string{
-			InvocationMetadataOpenCodeUserAgent: "opencode/1.2.3 ai-sdk/5.0",
+			InvocationMetadataOpenCodeUserAgent: "opencode/1.2.3 ai-sdk/provider-utils/4.0.23",
 			InvocationMetadataOpenCodeSessionID: "session-1",
 			InvocationMetadataOpenCodeClient: "ide",
 			InvocationMetadataOpenCodeProject: "project-1",
@@ -399,5 +399,32 @@ func TestOpenCodeZenBackendAppliesGateToStreaming(t *testing.T) {
 	}
 	if _, ok := event.(StreamCompleted); !ok {
 		t.Fatalf("stream event = %#v, want completion", event)
+	}
+}
+
+func TestOpenCodeZenBackendRejectsNonProviderUtilsUserAgent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("User-Agent"); got != "configured-agent" {
+			t.Errorf("User-Agent = %q, want configured fallback", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"resp-zen","model":"model-a","choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}`)
+	}))
+	defer server.Close()
+	backend, err := NewOpenCodeZenBackend(OpenAIBackendConfig{
+		BaseURL: server.URL + "/v1",
+		UserAgent: "configured-agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = backend.Invoke(context.Background(), Invocation{
+		Model: "model-a",
+		Metadata: map[string]string{
+			InvocationMetadataOpenCodeUserAgent: "opencode/1.2.3 ai-sdk/5.0",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

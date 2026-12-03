@@ -105,7 +105,7 @@ func (b *OpenAIBackend) applyOpenCodeZenHeaders(req *http.Request, inv Invocatio
 		return metadata[key]
 	}
 	userAgent := get(InvocationMetadataOpenCodeUserAgent)
-	if userAgent == "" || !strings.HasPrefix(userAgent, "opencode/") || !strings.Contains(userAgent, "ai-sdk/") {
+	if userAgent == "" || !strings.HasPrefix(userAgent, "opencode/") || !strings.Contains(userAgent, "ai-sdk/provider-utils/") {
 		userAgent = b.userAgent
 		if userAgent == "" {
 			userAgent = defaultOpenCodeZenUserAgent
