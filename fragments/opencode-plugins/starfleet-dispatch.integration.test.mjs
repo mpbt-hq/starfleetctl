@@ -373,6 +373,24 @@ process.stdin.on('end', () => {
       call.cmd === 'events.release' && call.ids?.includes('evt-prompt-timeout'),
     ), 'a stalled promptAsync releases its lease')
 
+    // A server-side acceptance can arrive after the client-side timeout. Its
+    // synthetic message ID must remain a tombstone so it cannot be mistaken
+    // for a new user turn and receive another Comms injection.
+    await hooks['chat.message'](
+      { sessionID: 'ses-integration' },
+      { message: { id: timedOutMessageID }, parts: [] },
+    )
+    const lateSystemOutput = { system: [] }
+    await hooks['experimental.chat.system.transform'](
+      { sessionID: 'ses-integration' },
+      lateSystemOutput,
+    )
+    assert.equal(
+      lateSystemOutput.system.some((part) => part.includes('directive payload for evt-prompt-timeout')),
+      false,
+      'a late timed-out synthetic message must not trigger a second Comms injection',
+    )
+
     // Retrying the same event reuses the same OpenCode message ID, so a late
     // server-side acceptance cannot create a duplicate user turn.
     updateState({ pollError: false, events: [makeEvent('evt-prompt-timeout')] })
