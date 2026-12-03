@@ -71,16 +71,21 @@ func (b *OpenAIBackend) newRequest(ctx context.Context, method, path string, bod
 
 type openAIModelList struct {
 	Data []struct {
-		ID           string            `json:"id"`
-		Object       string            `json:"object"`
-		Created      int64             `json:"created"`
-		OwnedBy      string            `json:"owned_by"`
-		DisplayName  string            `json:"display_name"`
-		Label        string            `json:"label"`
-		ContextLimit int               `json:"context_length"`
-		OutputLimit  int               `json:"max_output_tokens"`
-		Capabilities []string          `json:"capabilities"`
-		Metadata     map[string]string `json:"metadata"`
+		ID            string            `json:"id"`
+		Object        string            `json:"object"`
+		Created       int64             `json:"created"`
+		OwnedBy       string            `json:"owned_by"`
+		DisplayName   string            `json:"display_name"`
+		Label         string            `json:"label"`
+		Name          string            `json:"name"`
+		ContextLimit  int               `json:"context_length"`
+		Context       int               `json:"context"`
+		ContextWindow int               `json:"context_window"`
+		OutputLimit   int               `json:"max_output_tokens"`
+		Output        int               `json:"output"`
+		Capabilities  []string          `json:"capabilities"`
+		Caps          []string          `json:"caps"`
+		Metadata      map[string]string `json:"metadata"`
 	} `json:"data"`
 }
 
@@ -112,6 +117,24 @@ func (b *OpenAIBackend) Models(ctx context.Context) (ModelCatalog, error) {
 		if displayName == "" {
 			displayName = model.Label
 		}
+		if displayName == "" {
+			displayName = model.Name
+		}
+		contextLimit := model.ContextLimit
+		if contextLimit == 0 {
+			contextLimit = model.ContextWindow
+		}
+		if contextLimit == 0 {
+			contextLimit = model.Context
+		}
+		outputLimit := model.OutputLimit
+		if outputLimit == 0 {
+			outputLimit = model.Output
+		}
+		capabilities := model.Capabilities
+		if len(capabilities) == 0 {
+			capabilities = model.Caps
+		}
 		metadata := cloneStringMap(model.Metadata)
 		if model.Object != "" {
 			metadata["object"] = model.Object
@@ -124,8 +147,8 @@ func (b *OpenAIBackend) Models(ctx context.Context) (ModelCatalog, error) {
 		}
 		catalog.Models = append(catalog.Models, BackendModel{
 			ID: model.ID, DisplayName: displayName,
-			ContextLimit: model.ContextLimit, OutputLimit: model.OutputLimit,
-			Capabilities: append([]string(nil), model.Capabilities...), Metadata: metadata,
+			ContextLimit: contextLimit, OutputLimit: outputLimit,
+			Capabilities: append([]string(nil), capabilities...), Metadata: metadata,
 		})
 	}
 	return catalog, nil
