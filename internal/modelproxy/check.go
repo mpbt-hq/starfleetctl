@@ -16,13 +16,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -421,23 +419,12 @@ func fetchModelsRetryWithRegistry(prov Provider, registry *BackendRegistry) ([]s
 	return nil, lastErr
 }
 
-// statusOfError extracts the HTTP status code from a normalized provider
-// error, retaining support for the legacy fetchModels error text.
+// statusOfError extracts a status code only from the legacy fetchModels
+// error text. New adapters classify failures through ProviderError.Kind and
+// Retryable; HTTP status is deliberately not exposed across the backend boundary.
 func statusOfError(err error) int {
 	if err == nil {
 		return 0
-	}
-	var providerErr ProviderError
-	if errors.As(err, &providerErr) {
-		if code, parseErr := strconv.Atoi(providerErr.Metadata["http_status"]); parseErr == nil {
-			return code
-		}
-	}
-	var providerErrPtr *ProviderError
-	if errors.As(err, &providerErrPtr) && providerErrPtr != nil {
-		if code, parseErr := strconv.Atoi(providerErrPtr.Metadata["http_status"]); parseErr == nil {
-			return code
-		}
 	}
 	var code int
 	if _, scanErr := fmt.Sscanf(err.Error(), "models: upstream HTTP %d", &code); scanErr == nil {
