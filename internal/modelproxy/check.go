@@ -16,11 +16,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -396,14 +398,26 @@ func fetchModelsRetry(prov Provider) ([]string, error) {
 	return nil, lastErr
 }
 
-// statusOfError extracts the HTTP status code from a fetchModels error message
-// ("models: upstream HTTP %d"); 0 when there is none.
+// statusOfError extracts the HTTP status code from a normalized provider
+// error, retaining support for the legacy fetchModels error text.
 func statusOfError(err error) int {
 	if err == nil {
 		return 0
 	}
+	var providerErr ProviderError
+	if errors.As(err, &providerErr) {
+		if code, parseErr := strconv.Atoi(providerErr.Metadata["http_status"]); parseErr == nil {
+			return code
+		}
+	}
+	var providerErrPtr *ProviderError
+	if errors.As(err, &providerErrPtr) && providerErrPtr != nil {
+		if code, parseErr := strconv.Atoi(providerErrPtr.Metadata["http_status"]); parseErr == nil {
+			return code
+		}
+	}
 	var code int
-	if _, serr := fmt.Sscanf(err.Error(), "models: upstream HTTP %d", &code); serr == nil {
+	if _, scanErr := fmt.Sscanf(err.Error(), "models: upstream HTTP %d", &code); scanErr == nil {
 		return code
 	}
 	return 0
