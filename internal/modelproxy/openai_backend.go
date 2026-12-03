@@ -197,8 +197,15 @@ func (b *OpenAIBackend) Models(ctx context.Context) (ModelCatalog, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return ModelCatalog{}, readProviderHTTPError(resp)
 	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return ModelCatalog{}, ProviderError{Kind: ProviderErrorProtocol, Message: "read model catalog", Cause: err}
+	}
+	if providerErr, ok := normalizeOpenAIProviderError(resp.StatusCode, resp.Header, body); ok {
+		return ModelCatalog{}, providerErr
+	}
 	var wire openAIModelList
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&wire); err != nil {
+	if err := json.Unmarshal(body, &wire); err != nil {
 		return ModelCatalog{}, ProviderError{Kind: ProviderErrorProtocol, Message: "decode model catalog", Cause: err}
 	}
 	catalog := ModelCatalog{Models: make([]BackendModel, 0, len(wire.Data))}
@@ -585,6 +592,9 @@ func (b *OpenAIBackend) Invoke(ctx context.Context, inv Invocation) (BackendResp
 	if err != nil {
 		return BackendResponse{}, ProviderError{Kind: ProviderErrorProtocol, Message: "read chat completion", Cause: err}
 	}
+	if providerErr, ok := normalizeOpenAIProviderError(resp.StatusCode, resp.Header, responseBody); ok {
+		return BackendResponse{}, providerErr
+	}
 	var result openAIChatResponse
 	if err := json.Unmarshal(responseBody, &result); err != nil {
 		return BackendResponse{}, ProviderError{Kind: ProviderErrorProtocol, Message: "decode chat completion", Cause: err}
@@ -828,9 +838,24 @@ func normalizeTransportError(ctx context.Context, err error) error {
 
 func readProviderHTTPError(resp *http.Response) error {
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	providerErr, ok := normalizeOpenAIProviderError(resp.StatusCode, resp.Header, body)
+	if !ok {
+		providerErr = ProviderError{Kind: ProviderErrorProtocol, Message: "provider returned an invalid error response"}
+	}
+	if readErr != nil {
+		providerErr.Cause = readErr
+	}
+	return providerErr
+}
+
+// normalizeOpenAIProviderError translates HTTP and OpenAI-compatible error
+// payloads into the transport-independent ProviderError contract. The status
+// code and headers are consumed here and never escape through the result.
+func normalizeOpenAIProviderError(statusCode int, headers http.Header, body []byte) (ProviderError, bool) {
 	message := strings.TrimSpace(string(body))
 	var wire struct {
-		Error json.RawMessage `json:"error"`
+		Error  json.RawMessage `json:"error"`
+		Detail string          `json:"detail"`
 	}
 	var details struct {
 		Message string `json:"message"`
@@ -838,47 +863,86 @@ func readProviderHTTPError(resp *http.Response) error {
 		Code    string `json:"code"`
 	}
 	var extensions ExtensionBag
-	if json.Unmarshal(body, &wire) == nil && len(wire.Error) > 0 {
-		if json.Unmarshal(wire.Error, &details) == nil && details.Message != "" {
-			message = details.Message
+	hasError := statusCode < 200 || statusCode >= 300
+	if json.Unmarshal(body, &wire) == nil {
+		if len(wire.Error) > 0 && !bytes.Equal(wire.Error, []byte("null")) {
+			hasError = true
+			if json.Unmarshal(wire.Error, &details) == nil && details.Message != "" {
+				message = details.Message
+			} else {
+				var errorMessage string
+				if json.Unmarshal(wire.Error, &errorMessage) == nil && errorMessage != "" {
+					message = errorMessage
+				}
+			}
+			if decoded, err := decodeOpenAIExtensions(wire.Error, "message", "type", "code"); err == nil {
+				extensions = decoded
+			}
 		}
-		if decoded, err := decodeOpenAIExtensions(wire.Error, "message", "type", "code"); err == nil {
-			extensions = decoded
+		if wire.Detail != "" {
+			hasError = true
+			message = wire.Detail
 		}
 	}
+	if !hasError {
+		return ProviderError{}, false
+	}
 	if message == "" {
-		message = http.StatusText(resp.StatusCode)
+		if statusCode >= 400 {
+			message = http.StatusText(statusCode)
+		} else {
+			message = "provider returned an error payload"
+		}
 	}
 	kind := ProviderErrorProtocol
 	retryable := false
 	switch {
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+	case statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden:
 		kind = ProviderErrorAuthentication
-	case resp.StatusCode == http.StatusTooManyRequests:
+	case statusCode == http.StatusNotFound:
+		kind = ProviderErrorNotFound
+	case statusCode == http.StatusTooManyRequests:
 		kind, retryable = ProviderErrorRateLimited, true
-	case resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusGatewayTimeout:
+	case statusCode == http.StatusRequestTimeout || statusCode == http.StatusGatewayTimeout:
 		kind, retryable = ProviderErrorTimeout, true
-	case resp.StatusCode >= 500:
-		kind, retryable = ProviderErrorUnavailable, true
-	case resp.StatusCode >= 400 && resp.StatusCode < 500:
+	case statusCode >= 500:
+		kind, retryable = ProviderErrorServerError, true
+	case statusCode >= 400 && statusCode < 500:
 		kind = ProviderErrorInvalidRequest
 	}
-	metadata := map[string]string{"http_status": strconv.Itoa(resp.StatusCode)}
+	switch details.Type {
+	case "rate_limit_error":
+		kind, retryable = ProviderErrorRateLimited, true
+	case "server_error":
+		kind, retryable = ProviderErrorServerError, true
+	case "timeout_error":
+		kind, retryable = ProviderErrorTimeout, true
+	case "authentication_error", "permission_error":
+		kind = ProviderErrorAuthentication
+	case "invalid_request_error":
+		kind = ProviderErrorInvalidRequest
+	}
+	if strings.Contains(strings.ToLower(details.Code), "not_found") || strings.Contains(strings.ToLower(message), "model not found") {
+		kind, retryable = ProviderErrorNotFound, false
+	}
+	if retryableErrorText(message) {
+		kind, retryable = ProviderErrorRateLimited, true
+	}
+	if upstreamFaultText(message) {
+		kind, retryable = ProviderErrorBackendFault, true
+	}
+	metadata := make(map[string]string, 2)
 	if details.Type != "" {
 		metadata["provider_type"] = details.Type
 	}
 	if details.Code != "" {
 		metadata["provider_code"] = details.Code
 	}
-	providerErr := ProviderError{
+	return ProviderError{
 		Kind: kind, Message: message, Retryable: retryable,
-		RetryAfter: parseOpenAIRetryAfter(resp.Header.Get("Retry-After")),
+		RetryAfter: parseOpenAIRetryAfter(headers.Get("Retry-After")),
 		Metadata: metadata, Extensions: extensions,
-	}
-	if readErr != nil {
-		providerErr.Cause = readErr
-	}
-	return providerErr
+	}, true
 }
 
 func parseOpenAIRetryAfter(value string) time.Duration {
@@ -903,13 +967,23 @@ func normalizeOpenAIStreamError(message, providerType, code string) ProviderErro
 	case "rate_limit_error":
 		kind, retryable = ProviderErrorRateLimited, true
 	case "server_error":
-		kind, retryable = ProviderErrorUnavailable, true
+		kind, retryable = ProviderErrorServerError, true
 	case "timeout_error":
 		kind, retryable = ProviderErrorTimeout, true
 	case "authentication_error", "permission_error":
 		kind = ProviderErrorAuthentication
 	case "invalid_request_error":
 		kind = ProviderErrorInvalidRequest
+	}
+	if strings.Contains(strings.ToLower(code), "not_found") || strings.Contains(strings.ToLower(message), "model not found") {
+		kind = ProviderErrorNotFound
+		retryable = false
+	}
+	if retryableErrorText(message) {
+		kind, retryable = ProviderErrorRateLimited, true
+	}
+	if upstreamFaultText(message) {
+		kind, retryable = ProviderErrorBackendFault, true
 	}
 	metadata := make(map[string]string)
 	if providerType != "" {

@@ -68,7 +68,7 @@ func providerRequestTimeout(prov *Provider) time.Duration {
 }
 
 func isProviderSaturationError(providerErr ProviderError) bool {
-	if providerErr.Kind == ProviderErrorRateLimited || providerHTTPStatus(providerErr) == http.StatusTooManyRequests {
+	if providerErr.Kind == ProviderErrorRateLimited {
 		return true
 	}
 	message := strings.ToLower(providerErr.Message)
@@ -172,14 +172,13 @@ func (p *Proxy) forwardChatUnary(w http.ResponseWriter, r *http.Request, prov *P
 					providerErr = ProviderError{Kind: ProviderErrorInternal, Message: invokeErr.Error(), Cause: invokeErr}
 				}
 			}
-			status := providerHTTPStatus(providerErr)
 			isSaturation := isProviderSaturationError(providerErr)
-			isServerError := status >= 500 && status < 600
-			isUpstreamFault := upstreamFaultText(providerErr.Message)
-			isNotFound := status == http.StatusNotFound
+			isServerError := providerErr.Kind == ProviderErrorServerError
+			isUpstreamFault := providerErr.Kind == ProviderErrorBackendFault || upstreamFaultText(providerErr.Message)
+			isNotFound := providerErr.Kind == ProviderErrorNotFound
 			if (isUpstreamFault || isNotFound) && attempts < 2 {
 				attempts = 2
-				p.logf("%s/%s: HTTP %d/upstream fault on attempt 1 — extending budget to 2 attempts", ship, prov.ID, status)
+				p.logf("%s/%s: provider error %s/upstream fault on attempt 1 — extending budget to 2 attempts", ship, prov.ID, providerErr.Kind)
 			}
 			strat := p.getStrategyForModel(requestedModel)
 			if attempt < attempts && (providerErr.Retryable || isSaturation || isUpstreamFault || isNotFound) {
@@ -302,13 +301,12 @@ func (p *Proxy) recordSaturationDelay(prov *Provider, retryAfter time.Duration) 
 }
 
 func providerHTTPStatus(providerErr ProviderError) int {
-	if value := providerErr.Metadata["http_status"]; value != "" {
-		if status, err := strconv.Atoi(value); err == nil && status >= 400 && status <= 599 {
-			return status
-		}
-	}
 	switch providerErr.Kind {
 	case ProviderErrorInvalidRequest:
+		return http.StatusBadRequest
+	case ProviderErrorNotFound:
+		return http.StatusNotFound
+	case ProviderErrorBackendFault:
 		return http.StatusBadRequest
 	case ProviderErrorAuthentication:
 		return http.StatusUnauthorized
@@ -316,6 +314,8 @@ func providerHTTPStatus(providerErr ProviderError) int {
 		return http.StatusTooManyRequests
 	case ProviderErrorTimeout:
 		return http.StatusGatewayTimeout
+	case ProviderErrorServerError:
+		return http.StatusServiceUnavailable
 	case ProviderErrorUnavailable, ProviderErrorProtocol:
 		return http.StatusBadGateway
 	default:

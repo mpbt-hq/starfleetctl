@@ -65,11 +65,10 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 					return false
 				}
 				if singleAttemptRetryOK {
-					status := providerHTTPStatus(providerErr)
-					return isBackendStreamInterruption(providerErr) || status == http.StatusNotFound ||
+					return isBackendStreamInterruption(providerErr) || providerErr.Kind == ProviderErrorNotFound || providerErr.Kind == ProviderErrorBackendFault ||
 						upstreamFaultText(providerErr.Message) || isDegradedFunctionError(providerErr.Message)
 				}
-				return providerErr.Retryable || providerHTTPStatus(providerErr) == http.StatusNotFound ||
+				return providerErr.Retryable || providerErr.Kind == ProviderErrorNotFound || providerErr.Kind == ProviderErrorBackendFault ||
 					upstreamFaultText(providerErr.Message) || retryableErrorText(providerErr.Message) ||
 					isDegradedFunctionError(providerErr.Message)
 			},
@@ -463,8 +462,7 @@ func streamProviderError(err error) ProviderError {
 
 func (p *Proxy) tryBackendStreamFailover(w http.ResponseWriter, currentProvider **Provider, model *string, inv *Invocation, requestedModel, sessionID, ship string, effectiveLimit *int, retries *int, stream *EventStream, startTime time.Time, providerErr ProviderError, openStream func() error) (bool, error) {
 	strategy := p.getStrategyForModel(requestedModel)
-	status := providerHTTPStatus(providerErr)
-	if strategy == nil || !(providerErr.Retryable || status >= 500 || status == http.StatusNotFound || upstreamFaultText(providerErr.Message) || retryableErrorText(providerErr.Message)) {
+	if strategy == nil || !(providerErr.Retryable || providerErr.Kind == ProviderErrorServerError || providerErr.Kind == ProviderErrorNotFound || providerErr.Kind == ProviderErrorBackendFault || upstreamFaultText(providerErr.Message) || retryableErrorText(providerErr.Message)) {
 		return false, nil
 	}
 	p.checkCircuitBreaker(strategy, *model)

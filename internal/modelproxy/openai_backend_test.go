@@ -139,8 +139,92 @@ func TestOpenAIBackendMapsHTTPProviderErrors(t *testing.T) {
 	if !errors.As(err, &providerErr) {
 		t.Fatalf("error %T = %v, want ProviderError", err, err)
 	}
-	if providerErr.Kind != ProviderErrorRateLimited || !providerErr.Retryable || providerErr.RetryAfter != 2*time.Second || providerErr.Metadata["http_status"] != "429" {
+	if providerErr.Kind != ProviderErrorRateLimited || !providerErr.Retryable || providerErr.RetryAfter != 2*time.Second || providerErr.Metadata["provider_type"] != "rate_limit_error" || providerErr.Metadata["provider_code"] != "rate_limit_exceeded" {
 		t.Fatalf("provider error = %+v", providerErr)
+	}
+	if _, ok := providerErr.Metadata["http_status"]; ok {
+		t.Fatalf("normalized provider error leaked HTTP status metadata: %+v", providerErr.Metadata)
+	}
+}
+
+
+func TestOpenAIBackendMapsHTTPStatusToNormalizedKinds(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		body      string
+		kind      ProviderErrorKind
+		retryable bool
+	}{
+		{name: "not found", status: http.StatusNotFound, body: `{"error":{"message":"model not found"}}`, kind: ProviderErrorNotFound},
+		{name: "server error", status: http.StatusServiceUnavailable, body: `{"error":{"message":"provider failure"}}`, kind: ProviderErrorServerError, retryable: true},
+		{name: "degraded provider", status: http.StatusBadRequest, body: `{"detail":"Function id 'x': DEGRADED function cannot be invoked"}`, kind: ProviderErrorBackendFault, retryable: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newTestOpenAIBackend(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			_, err := backend.Models(context.Background())
+			var providerErr ProviderError
+			if !errors.As(err, &providerErr) {
+				t.Fatalf("error %T = %v, want ProviderError", err, err)
+			}
+			if providerErr.Kind != tc.kind || providerErr.Retryable != tc.retryable {
+				t.Fatalf("provider error = %+v, want kind=%s retryable=%t", providerErr, tc.kind, tc.retryable)
+			}
+			if _, ok := providerErr.Metadata["http_status"]; ok {
+				t.Fatalf("normalized provider error leaked HTTP status metadata: %+v", providerErr.Metadata)
+			}
+		})
+	}
+}
+
+func TestOpenAIBackendNormalizesHTTP200ErrorPayloads(t *testing.T) {
+	cases := []struct {
+		name      string
+		body      string
+		kind      ProviderErrorKind
+		retryable bool
+	}{
+		{name: "saturation", body: `{"error":{"message":"ResourceExhausted: Worker local total request limit reached"}}`, kind: ProviderErrorRateLimited, retryable: true},
+		{name: "degraded provider", body: `{"detail":"Function id 'x': DEGRADED function cannot be invoked"}`, kind: ProviderErrorBackendFault, retryable: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newTestOpenAIBackend(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				fmt.Fprint(w, tc.body)
+			}))
+			_, err := backend.Invoke(context.Background(), Invocation{Model: "model-a"})
+			var providerErr ProviderError
+			if !errors.As(err, &providerErr) {
+				t.Fatalf("error %T = %v, want ProviderError", err, err)
+			}
+			if providerErr.Kind != tc.kind || providerErr.Retryable != tc.retryable {
+				t.Fatalf("provider error = %+v, want kind=%s retryable=%t", providerErr, tc.kind, tc.retryable)
+			}
+		})
+	}
+}
+
+func TestOpenAIBackendStreamNormalizesSaturationErrorText(t *testing.T) {
+	backend := newTestOpenAIBackend(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "data: {\"error\":{\"message\":\"ResourceExhausted: Worker local total request limit reached\"}}\n\n")
+	}))
+	stream, err := backend.Stream(context.Background(), Invocation{Model: "model-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	event, err := stream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed, ok := event.(StreamFailed)
+	if !ok || failed.Error.Kind != ProviderErrorRateLimited || !failed.Error.Retryable {
+		t.Fatalf("stream failure = %#v, want retryable rate-limit error", event)
 	}
 }
 

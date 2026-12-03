@@ -201,8 +201,7 @@ func TestForwardChatStreamBackendRetriesRetryableHTTPNotFound(t *testing.T) {
 	backend := &scriptedStreamBackend{
 		streamErrors: []error{
 			ProviderError{
-				Kind: ProviderErrorInvalidRequest, Message: "model not found",
-				Metadata: map[string]string{"http_status": "404"},
+				Kind: ProviderErrorNotFound, Message: "model not found",
 			},
 		},
 		streams: [][]StreamEvent{
@@ -260,7 +259,7 @@ func TestProviderSaturationClassification(t *testing.T) {
 		want bool
 	}{
 		{name: "rate limited kind", err: ProviderError{Kind: ProviderErrorRateLimited}, want: true},
-		{name: "http 429", err: ProviderError{Metadata: map[string]string{"http_status": "429"}}, want: true},
+		{name: "not found", err: ProviderError{Kind: ProviderErrorNotFound}, want: false},
 		{name: "resource exhausted", err: ProviderError{Message: "ResourceExhausted: Worker local total request limit reached"}, want: true},
 		{name: "transport reset", err: ProviderError{Kind: ProviderErrorUnavailable, Message: "connection reset by peer", Retryable: true}, want: false},
 		{name: "generic timeout", err: ProviderError{Kind: ProviderErrorTimeout, Message: "request timed out", Retryable: true}, want: false},

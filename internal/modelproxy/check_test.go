@@ -340,9 +340,9 @@ func TestHealthState_ToolCallsRoundtrip(t *testing.T) {
 }
 
 
-func TestStatusOfErrorReadsNormalizedHTTPStatus(t *testing.T) {
-	if got := statusOfError(ProviderError{Metadata: map[string]string{"http_status": "429"}}); got != http.StatusTooManyRequests {
-		t.Fatalf("statusOfError(normalized) = %d, want %d", got, http.StatusTooManyRequests)
+func TestStatusOfErrorReadsLegacyHTTPStatusOnly(t *testing.T) {
+	if got := statusOfError(ProviderError{Kind: ProviderErrorRateLimited, Retryable: true}); got != 0 {
+		t.Fatalf("statusOfError(normalized) = %d, want no transport status", got)
 	}
 	if got := statusOfError(fmt.Errorf("models: upstream HTTP 503")); got != http.StatusServiceUnavailable {
 		t.Fatalf("statusOfError(legacy) = %d, want %d", got, http.StatusServiceUnavailable)
