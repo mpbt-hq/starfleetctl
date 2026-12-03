@@ -4,13 +4,10 @@
 package modelproxy
 
 import (
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
-	"strings"
 	"testing"
 )
 
@@ -109,155 +106,6 @@ func TestLoadNoConfigFile(t *testing.T) {
 	}
 	if len(cfg.Providers) != 0 {
 		t.Fatalf("providers = %d, want 0", len(cfg.Providers))
-	}
-}
-
-// opencodeClientUA is the User-Agent the real opencode client sends (and that
-// the Zen free-tier gate accepts verbatim: opencode/ prefix plus ai-sdk token).
-const opencodeClientUA = "opencode/1.18.35 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14"
-
-func TestApplyUpstreamHeaders(t *testing.T) {
-	tests := []struct {
-		name        string
-		prov        Provider
-		from        map[string]string // client request headers ("" = absent)
-		wantUA      string
-		wantSession string
-		wantClient  string
-		wantProject string
-		wantRequest string
-	}{
-		{
-			name:   "generic provider untouched",
-			prov:   Provider{ID: "nim-proxy", Type: ""},
-			from:   map[string]string{"User-Agent": "opencode/1.18.30"},
-			wantUA: "",
-		},
-		{
-			name:        "forwards full opencode UA and maps X-Session-Id to both session headers",
-			prov:        Provider{ID: "zen-proxy", Type: "opencode-zen"},
-			from:        map[string]string{"X-Session-Id": "ses_realid", "User-Agent": opencodeClientUA},
-			wantUA:      opencodeClientUA,
-			wantSession: "ses_realid",
-			wantClient:  "cli",
-			wantProject: "global",
-		},
-		{
-			name:        "opencode-zen prefers explicit x-opencode-session over X-Session-Id",
-			prov:        Provider{ID: "zen-proxy", Type: "opencode-zen"},
-			from:        map[string]string{"x-opencode-session": "ses_explicit", "X-Session-Id": "ses_client"},
-			wantUA:      defaultOpenCodeZenUserAgent,
-			wantSession: "ses_explicit",
-			wantClient:  "cli",
-			wantProject: "global",
-		},
-		{
-			name:        "opencode-zen prefers x-opencode-session-id over x-opencode-session",
-			prov:        Provider{ID: "zen-proxy", Type: "opencode-zen"},
-			from:        map[string]string{"x-opencode-session-id": "ses_idhdr", "x-opencode-session": "ses_sess"},
-			wantUA:      defaultOpenCodeZenUserAgent,
-			wantSession: "ses_idhdr",
-			wantClient:  "cli",
-			wantProject: "global",
-		},
-		{
-			name:        "no client request leaves session unset and uses default UA",
-			prov:        Provider{ID: "zen-proxy", Type: "opencode-zen"},
-			from:        nil,
-			wantUA:      defaultOpenCodeZenUserAgent,
-			wantSession: "",
-			wantClient:  "cli",
-			wantProject: "global",
-		},
-		{
-			name:        "forwards client x-opencode-request verbatim, never synthesizes one",
-			prov:        Provider{ID: "zen-proxy", Type: "opencode-zen"},
-			from:        map[string]string{"x-opencode-request": "msg_13ae660ca001R4bmhSmJaN1vnE", "X-Session-Id": "ses_realid", "User-Agent": opencodeClientUA},
-			wantUA:      opencodeClientUA,
-			wantSession: "ses_realid",
-			wantClient:  "cli",
-			wantProject: "global",
-			wantRequest: "msg_13ae660ca001R4bmhSmJaN1vnE",
-		},
-		{
-			name:        "non-opencode client UA falls back to default zen UA",
-			prov:        Provider{ID: "zen-proxy", Type: "opencode-zen"},
-			from:        map[string]string{"User-Agent": "curl/8.0"},
-			wantUA:      defaultOpenCodeZenUserAgent,
-			wantSession: "",
-			wantClient:  "cli",
-			wantProject: "global",
-		},
-		{
-			name:        "bare opencode UA without ai-sdk token falls back to default",
-			prov:        Provider{ID: "zen-proxy", Type: "opencode-zen"},
-			from:        map[string]string{"User-Agent": "opencode/1.18.30"},
-			wantUA:      defaultOpenCodeZenUserAgent,
-			wantSession: "",
-			wantClient:  "cli",
-			wantProject: "global",
-		},
-		{
-			name:        "user_agent override wins over default",
-			prov:        Provider{ID: "zen-proxy", Type: "opencode-zen", UserAgent: "opencode/9.9.9"},
-			from:        map[string]string{"User-Agent": "curl/8.0"},
-			wantUA:      "opencode/9.9.9",
-			wantSession: "",
-			wantClient:  "cli",
-			wantProject: "global",
-		},
-		{
-			name:        "legacy zen- prefixed id still classified",
-			prov:        Provider{ID: "zen-proxy"},
-			from:        nil,
-			wantUA:      defaultOpenCodeZenUserAgent,
-			wantSession: "",
-			wantClient:  "cli",
-			wantProject: "global",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			up := httptest.NewRequest(http.MethodPost, "/v1", nil)
-			var from *http.Request
-			if tt.from != nil {
-				from = httptest.NewRequest(http.MethodPost, "/v1", nil)
-				for k, v := range tt.from {
-					from.Header.Set(k, v)
-				}
-			}
-			tt.prov.applyUpstreamHeaders(up, from)
-
-			if got := up.Header.Get("User-Agent"); got != tt.wantUA {
-				t.Errorf("User-Agent = %q, want %q", got, tt.wantUA)
-			}
-
-			zen := tt.prov.Type == "opencode-zen" || strings.HasPrefix(tt.prov.ID, "zen-")
-			if !zen {
-				return // generic providers must not touch zen headers
-			}
-
-			// Both session spellings must always carry the same value, and must
-			// be left unset entirely when the client provided no session.
-			gotSess := up.Header.Get("x-opencode-session")
-			gotSessID := up.Header.Get("x-opencode-session-id")
-			if gotSess != tt.wantSession {
-				t.Errorf("x-opencode-session = %q, want %q", gotSess, tt.wantSession)
-			}
-			if gotSessID != tt.wantSession {
-				t.Errorf("x-opencode-session-id = %q, want %q", gotSessID, tt.wantSession)
-			}
-			if got := up.Header.Get("x-opencode-client"); got != tt.wantClient {
-				t.Errorf("x-opencode-client = %q, want %q", got, tt.wantClient)
-			}
-			if got := up.Header.Get("x-opencode-project"); got != tt.wantProject {
-				t.Errorf("x-opencode-project = %q, want %q", got, tt.wantProject)
-			}
-			if got := up.Header.Get("x-opencode-request"); got != tt.wantRequest {
-				t.Errorf("x-opencode-request = %q, want %q", got, tt.wantRequest)
-			}
-		})
 	}
 }
 

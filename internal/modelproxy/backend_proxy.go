@@ -40,6 +40,25 @@ func newProviderBackend(prov *Provider) (Backend, error) {
 	return backend, nil
 }
 
+func (p *Proxy) backendForProvider(prov *Provider) (Backend, error) {
+	if prov == nil {
+		return nil, ProviderError{Kind: ProviderErrorInternal, Message: "provider is nil"}
+	}
+	if p.backends == nil {
+		return nil, ProviderError{Kind: ProviderErrorInternal, Message: "provider backend registry is unavailable"}
+	}
+	backend := p.backends.Get(prov.ID)
+	if backend != nil {
+		return backend, nil
+	}
+	if err := p.backends.InitError(prov.ID); err != nil {
+		return nil, ProviderError{
+			Kind: ProviderErrorInternal, Message: fmt.Sprintf("provider %s backend initialization failed: %v", prov.ID, err), Cause: err,
+		}
+	}
+	return nil, ProviderError{Kind: ProviderErrorInternal, Message: fmt.Sprintf("provider %s has no backend adapter", prov.ID)}
+}
+
 func newProviderHTTPClient(prov *Provider) *http.Client {
 	responseHeaderTimeout := 30 * time.Second
 	if prov.ResponseHeaderTimeout > 0 {
@@ -83,6 +102,14 @@ func isProviderSaturationError(providerErr ProviderError) bool {
 	return false
 }
 
+// headerFrom reads a client header without exposing HTTP details to provider adapters.
+func headerFrom(r *http.Request, key string) string {
+	if r == nil {
+		return ""
+	}
+	return r.Header.Get(key)
+}
+
 func openAIInvocationMetadata(r *http.Request, sessionID string) map[string]string {
 	metadata := make(map[string]string)
 	if userAgent := headerFrom(r, "User-Agent"); userAgent != "" {
@@ -124,12 +151,13 @@ func (p *Proxy) forwardChatUnary(w http.ResponseWriter, r *http.Request, prov *P
 		return
 	}
 	if streaming {
-		p.forwardChat(w, r, prov, model, body, true, ship, requestedModel, effectiveLimit, sessionID)
+		p.forwardChatStreamBackend(w, r, prov, model, body, ship, requestedModel, effectiveLimit, sessionID)
 		return
 	}
-	backend := p.backends.Get(prov.ID)
-	if backend == nil {
-		p.forwardChat(w, r, prov, model, body, false, ship, requestedModel, effectiveLimit, sessionID)
+	backend, backendErr := p.backendForProvider(prov)
+	if backendErr != nil {
+		p.tracker.record(ship, prov.ID, requestedModel, nil, 0, true)
+		writeProviderError(w, streamProviderError(backendErr))
 		return
 	}
 	inv.Model = model
@@ -207,9 +235,13 @@ func (p *Proxy) forwardChatUnary(w http.ResponseWriter, r *http.Request, prov *P
 						} else {
 							w.Header().Del("X-Context-Limit")
 						}
-						backend = p.backends.Get(prov.ID)
-						if backend == nil {
-							p.forwardChat(w, r, prov, model, body, false, ship, requestedModel, effectiveLimit, sessionID)
+						backend, backendErr = p.backendForProvider(prov)
+						if backendErr != nil {
+							providerErr := streamProviderError(backendErr)
+							p.tracker.record(ship, prov.ID, requestedModel, nil, retries, true)
+							p.recordStrategyMetrics(strat, model, time.Since(startTime), 0, backendErr)
+							p.checkCircuitBreaker(strat, model)
+							writeProviderError(w, providerErr)
 							return
 						}
 						attempts = prov.MaxRetries + 1

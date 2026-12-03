@@ -417,8 +417,8 @@ func TestOpenCodeZenBackendAppliesIdentityAndToolGate(t *testing.T) {
 
 func TestOpenCodeZenBackendDoesNotInventSessionOrRequestID(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("User-Agent"); got != "configured-agent" {
-			t.Errorf("User-Agent = %q", got)
+		if got := r.Header.Get("User-Agent"); got != "opencode/1.2.3 ai-sdk/provider-utils/4.0" {
+			t.Errorf("User-Agent = %q, want configured User-Agent", got)
 		}
 		for _, name := range []string{"x-opencode-session", "x-opencode-session-id", "x-opencode-request"} {
 			if got := r.Header.Get(name); got != "" {
@@ -440,7 +440,7 @@ func TestOpenCodeZenBackendDoesNotInventSessionOrRequestID(t *testing.T) {
 		fmt.Fprint(w, `{"id":"resp-zen","model":"model-a","choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}`)
 	}))
 	defer server.Close()
-	backend, err := NewOpenCodeZenBackend(OpenAIBackendConfig{BaseURL: server.URL + "/v1", UserAgent: "configured-agent"})
+	backend, err := NewOpenCodeZenBackend(OpenAIBackendConfig{BaseURL: server.URL + "/v1", UserAgent: "opencode/1.2.3 ai-sdk/provider-utils/4.0"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -619,6 +619,17 @@ func TestOpenAIBackendEncodesExtendedOptionsAndExtensions(t *testing.T) {
 	}
 }
 
+func TestEnsureZenToolsPreservesLargeNumbers(t *testing.T) {
+	payload := []byte(`{"custom":{"large":9007199254740993}}`)
+	body, err := ensureZenTools(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `"large":9007199254740993`) {
+		t.Fatalf("Zen request lost numeric precision: %s", body)
+	}
+}
+
 func TestOpenAIBackendRejectsInvalidToolChoice(t *testing.T) {
 	for _, choice := range []*ToolChoice{
 		{Mode: "function"},
@@ -633,7 +644,7 @@ func TestOpenAIBackendRejectsInvalidToolChoice(t *testing.T) {
 
 func TestOpenCodeZenBackendRejectsNonProviderUtilsUserAgent(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("User-Agent"); got != "configured-agent" {
+		if got := r.Header.Get("User-Agent"); got != "opencode/1.2.3 ai-sdk/provider-utils/4.0" {
 			t.Errorf("User-Agent = %q, want configured fallback", got)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -642,7 +653,7 @@ func TestOpenCodeZenBackendRejectsNonProviderUtilsUserAgent(t *testing.T) {
 	defer server.Close()
 	backend, err := NewOpenCodeZenBackend(OpenAIBackendConfig{
 		BaseURL: server.URL + "/v1",
-		UserAgent: "configured-agent",
+		UserAgent: "opencode/1.2.3 ai-sdk/provider-utils/4.0",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -650,10 +661,39 @@ func TestOpenCodeZenBackendRejectsNonProviderUtilsUserAgent(t *testing.T) {
 	_, err = backend.Invoke(context.Background(), Invocation{
 		Model: "model-a",
 		Metadata: map[string]string{
-			InvocationMetadataOpenCodeUserAgent: "opencode/1.2.3 ai-sdk/5.0",
+			InvocationMetadataOpenCodeUserAgent: "opencode/1.2.3 ai-sdk/openai/5.0",
 		},
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenCodeZenBackendModelsUseDefaultIdentity(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("path = %q", r.URL.Path)
+		}
+		if got := r.Header.Get("User-Agent"); got != "configured-agent" {
+			t.Errorf("User-Agent = %q", got)
+		}
+		if r.Header.Get("x-opencode-client") != "cli" || r.Header.Get("x-opencode-project") != "global" {
+			t.Errorf("default OpenCode headers = %#v", r.Header)
+		}
+		for _, name := range []string{"x-opencode-session", "x-opencode-session-id", "x-opencode-request"} {
+			if got := r.Header.Get(name); got != "" {
+				t.Errorf("%s = %q, want empty", name, got)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[]}`)
+	}))
+	defer server.Close()
+	backend, err := NewOpenCodeZenBackend(OpenAIBackendConfig{BaseURL: server.URL + "/v1", UserAgent: "configured-agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.Models(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 }
