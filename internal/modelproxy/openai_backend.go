@@ -291,7 +291,7 @@ func (b *OpenAIBackend) Invoke(ctx context.Context, inv Invocation) (BackendResp
 		}
 		out.Parts = append(out.Parts, parts...)
 		for _, call := range choice.Message.ToolCalls {
-			out.Parts = append(out.Parts, ResponsePart{ToolCall: &ToolCall{
+			out.Parts = append(out.Parts, ResponsePart{Kind: PartToolCall, ToolCall: &ToolCall{
 				ID: call.ID, Name: call.Function.Name, Arguments: call.Function.Arguments,
 			}})
 		}
@@ -566,10 +566,12 @@ func (s *openAIEventStream) decodeFrame(data string) (StreamEvent, bool) {
 		Usage *openAIUsage `json:"usage"`
 	}
 	if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+		s.pending = nil
 		s.terminal = true
 		return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream event", Cause: err}}, true
 	}
 	if chunk.Error != nil {
+		s.pending = nil
 		s.terminal = true
 		return StreamFailed{Error: ProviderError{
 			Kind: ProviderErrorProtocol, Message: chunk.Error.Message,
@@ -587,6 +589,7 @@ func (s *openAIEventStream) decodeFrame(data string) (StreamEvent, bool) {
 		if len(choice.Delta.Content) > 0 && !bytes.Equal(choice.Delta.Content, []byte("null")) {
 			var text string
 			if err := json.Unmarshal(choice.Delta.Content, &text); err != nil {
+				s.pending = nil
 				s.terminal = true
 				return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode streamed content delta", Cause: err}}, true
 			}
