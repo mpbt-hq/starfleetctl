@@ -283,6 +283,7 @@ type openAIChatRequest struct {
 	Metadata            map[string]any  `json:"metadata,omitempty"`
 }
 
+
 type openAIStop []string
 
 func (s *openAIStop) UnmarshalJSON(data []byte) error {
@@ -850,14 +851,21 @@ func readProviderHTTPError(resp *http.Response) error {
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	message := strings.TrimSpace(string(body))
 	var wire struct {
-		Error struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-			Code    string `json:"code"`
-		} `json:"error"`
+		Error json.RawMessage `json:"error"`
 	}
-	if json.Unmarshal(body, &wire) == nil && wire.Error.Message != "" {
-		message = wire.Error.Message
+	var details struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    string `json:"code"`
+	}
+	var extensions ExtensionBag
+	if json.Unmarshal(body, &wire) == nil && len(wire.Error) > 0 {
+		if json.Unmarshal(wire.Error, &details) == nil && details.Message != "" {
+			message = details.Message
+		}
+		if decoded, err := decodeOpenAIExtensions(wire.Error, "message", "type", "code"); err == nil {
+			extensions = decoded
+		}
 	}
 	if message == "" {
 		message = http.StatusText(resp.StatusCode)
@@ -877,15 +885,16 @@ func readProviderHTTPError(resp *http.Response) error {
 		kind = ProviderErrorInvalidRequest
 	}
 	metadata := map[string]string{"http_status": strconv.Itoa(resp.StatusCode)}
-	if wire.Error.Type != "" {
-		metadata["provider_type"] = wire.Error.Type
+	if details.Type != "" {
+		metadata["provider_type"] = details.Type
 	}
-	if wire.Error.Code != "" {
-		metadata["provider_code"] = wire.Error.Code
+	if details.Code != "" {
+		metadata["provider_code"] = details.Code
 	}
 	providerErr := ProviderError{
 		Kind: kind, Message: message, Retryable: retryable,
-		RetryAfter: parseOpenAIRetryAfter(resp.Header.Get("Retry-After")), Metadata: metadata,
+		RetryAfter: parseOpenAIRetryAfter(resp.Header.Get("Retry-After")),
+		Metadata: metadata, Extensions: extensions,
 	}
 	if readErr != nil {
 		providerErr.Cause = readErr
