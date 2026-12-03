@@ -19,6 +19,8 @@ type RetryPolicy struct {
 	BaseDelay         time.Duration
 	MaxDelay          time.Duration
 	MaxBufferedEvents int
+	OnRetry           func(attempt int, providerErr ProviderError)
+	ShouldRetry       func(providerErr ProviderError) bool
 }
 
 // RetryMiddleware retries normalized transient provider failures. Invocation
@@ -54,8 +56,11 @@ func (b *retryBackend) Models(ctx context.Context) (ModelCatalog, error) {
 			return catalog, err
 		}
 		providerErr, ok := IsProviderError(err)
-		if !ok || !providerErr.Retryable {
+		if !ok || !shouldRetryProviderError(b.policy, providerErr) {
 			return ModelCatalog{}, err
+		}
+		if b.policy.OnRetry != nil {
+			b.policy.OnRetry(attempt, providerErr)
 		}
 		if err := waitRetry(ctx, retryDelay(b.policy, attempt, providerErr)); err != nil {
 			return ModelCatalog{}, err
@@ -73,8 +78,11 @@ func (b *retryBackend) Invoke(ctx context.Context, inv Invocation) (BackendRespo
 			return response, err
 		}
 		providerErr, ok := IsProviderError(err)
-		if !ok || !providerErr.Retryable {
+		if !ok || !shouldRetryProviderError(b.policy, providerErr) {
 			return BackendResponse{}, err
+		}
+		if b.policy.OnRetry != nil {
+			b.policy.OnRetry(attempt, providerErr)
 		}
 		if err := waitRetry(ctx, retryDelay(b.policy, attempt, providerErr)); err != nil {
 			return BackendResponse{}, err
@@ -108,13 +116,23 @@ func (b *retryBackend) openStream(ctx context.Context, inv Invocation, maxAttemp
 			return stream, attempt, err
 		}
 		providerErr, ok := IsProviderError(err)
-		if !ok || !providerErr.Retryable {
+		if !ok || !shouldRetryProviderError(b.policy, providerErr) {
 			return nil, attempt, err
+		}
+		if b.policy.OnRetry != nil {
+			b.policy.OnRetry(attempt, providerErr)
 		}
 		if err := waitRetry(ctx, retryDelay(b.policy, attempt, providerErr)); err != nil {
 			return nil, attempt, err
 		}
 	}
+}
+
+func shouldRetryProviderError(policy RetryPolicy, providerErr ProviderError) bool {
+	if policy.ShouldRetry != nil {
+		return policy.ShouldRetry(providerErr)
+	}
+	return providerErr.Retryable
 }
 
 func retryDelay(policy RetryPolicy, attempt int, providerErr ProviderError) time.Duration {
@@ -250,6 +268,23 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 
 		event, err := s.current.Recv()
 		if err != nil {
+			providerErr := streamProviderError(err)
+			if s.invocation.ReplaySafe && !s.committed() && shouldRetryProviderError(s.policy, providerErr) &&
+				s.attempts < s.maxAttempts && s.beginRetry() {
+				retryErr, retryProviderErr := s.retry(providerErr)
+				if retryErr == nil && retryProviderErr == nil {
+					continue
+				}
+				s.terminal = true
+				if retryProviderErr != nil {
+					s.queuePreContent(StreamFailed{Error: *retryProviderErr}, true)
+					continue
+				}
+				s.pending = append(s.pending, s.preContent...)
+				s.preContent = nil
+				s.pendingErr = retryErr
+				continue
+			}
 			s.terminal = true
 			s.pending = append(s.pending, s.preContent...)
 			s.preContent = nil
@@ -292,7 +327,7 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 			s.commitState.Store(streamRetryStateCommitted)
 			s.queuePreContent(event, false)
 		case StreamFailed:
-			if s.invocation.ReplaySafe && typed.Error.Retryable && s.attempts < s.maxAttempts && s.beginRetry() {
+			if s.invocation.ReplaySafe && shouldRetryProviderError(s.policy, typed.Error) && s.attempts < s.maxAttempts && s.beginRetry() {
 				retryErr, providerErr := s.retry(typed.Error)
 				if retryErr == nil && providerErr == nil {
 					continue
@@ -347,6 +382,9 @@ func (s *retryingEventStream) retry(failure ProviderError) (error, *ProviderErro
 		if s.commitState.Load() != streamRetryStateRetrying {
 			return nil, &lastProviderErr
 		}
+		if s.policy.OnRetry != nil {
+			s.policy.OnRetry(s.attempts, lastProviderErr)
+		}
 		if err := waitRetryForStream(s.ctx, retryDelay(s.policy, s.attempts, lastProviderErr), s.commitCh); err != nil {
 			if errors.Is(err, errStreamCommitted) {
 				return nil, &lastProviderErr
@@ -369,7 +407,7 @@ func (s *retryingEventStream) retry(failure ProviderError) (error, *ProviderErro
 			return err, nil
 		}
 		lastProviderErr = providerErr
-		if !providerErr.Retryable || s.attempts >= s.maxAttempts {
+		if !shouldRetryProviderError(s.policy, providerErr) || s.attempts >= s.maxAttempts {
 			return nil, &lastProviderErr
 		}
 		if !s.commitState.CompareAndSwap(streamRetryStateAttemptStarted, streamRetryStateRetrying) {

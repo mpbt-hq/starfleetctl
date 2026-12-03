@@ -253,7 +253,7 @@ func TestOpenAIBackendStreamWithoutDoneFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if failed, ok := event.(StreamFailed); !ok || failed.Error.Kind != ProviderErrorProtocol {
+	if failed, ok := event.(StreamFailed); !ok || failed.Error.Kind != ProviderErrorUnavailable || !failed.Error.Retryable {
 		t.Fatalf("second event = %#v, want missing-DONE failure", event)
 	}
 	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {

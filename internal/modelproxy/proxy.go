@@ -279,6 +279,23 @@ func (rw *responseRecorder) Unwrap() http.ResponseWriter {
 	return rw.ResponseWriter
 }
 
+func (rw *responseRecorder) Flush() {
+	if flusher, ok := rw.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (rw *responseRecorder) FlushError() error {
+	if flusher, ok := rw.ResponseWriter.(interface{ FlushError() error }); ok {
+		return flusher.FlushError()
+	}
+	if flusher, ok := rw.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+		return nil
+	}
+	return http.ErrNotSupported
+}
+
 func (p *Proxy) logf(format string, args ...any) {
 	p.logger.Printf("[model-proxy] "+format, args...)
 }
@@ -1322,8 +1339,12 @@ func (p *Proxy) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	ship := shipFromRequest(r.Header.Get("Authorization"))
 	streaming := isStreamingRequest(body)
-	if !streaming && p.backends[prov.ID] != nil {
-		p.forwardChatUnary(w, r, prov, upstreamModel, body, ship, req.Model, effectiveLimit, sessionID)
+	if p.backends[prov.ID] != nil {
+		if streaming {
+			p.forwardChatStreamBackend(w, r, prov, upstreamModel, body, ship, req.Model, effectiveLimit, sessionID)
+		} else {
+			p.forwardChatUnary(w, r, prov, upstreamModel, body, ship, req.Model, effectiveLimit, sessionID)
+		}
 		return
 	}
 	p.forwardChat(w, r, prov, upstreamModel, body, streaming, ship, req.Model, effectiveLimit, sessionID)

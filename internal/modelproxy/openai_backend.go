@@ -1037,7 +1037,7 @@ func (s *openAIEventStream) Recv() (StreamEvent, error) {
 			}
 			s.terminal = true
 			if errors.Is(err, io.EOF) {
-				return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "stream ended before [DONE]"}}, nil
+				return StreamFailed{Error: ProviderError{Kind: ProviderErrorUnavailable, Message: "stream ended before [DONE]", Retryable: true}}, nil
 			}
 			return StreamFailed{Error: ProviderError{Kind: ProviderErrorUnavailable, Message: "read provider stream", Retryable: true, Cause: err}, Frame: frame.Metadata}, nil
 		}
@@ -1233,8 +1233,6 @@ func (s *openAIEventStream) decodeFrame(frame openAISSEFrame) (StreamEvent, bool
 			s.terminal = true
 			return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream delta extensions", Cause: err}, Frame: frame.Metadata}, true
 		}
-		eventExtensions := mergeOpenAIExtensionBags(nil, choiceExtensions)
-		eventExtensions = mergeOpenAIExtensionBags(eventExtensions, deltaExtensions)
 		var delta struct {
 			Content   json.RawMessage   `json:"content"`
 			ToolCalls []json.RawMessage `json:"tool_calls"`
@@ -1256,7 +1254,7 @@ func (s *openAIEventStream) decodeFrame(frame openAISSEFrame) (StreamEvent, bool
 			for _, part := range parts {
 				s.pending = append(s.pending, StreamContentDelta{
 					Index: choice.Index, Part: part, Logprobs: logprobs,
-					Extensions: eventExtensions, Frame: frame.Metadata,
+					Extensions: choiceExtensions, DeltaExtensions: deltaExtensions, Frame: frame.Metadata,
 				})
 			}
 		}
@@ -1277,13 +1275,12 @@ func (s *openAIEventStream) decodeFrame(frame openAISSEFrame) (StreamEvent, bool
 				s.terminal = true
 				return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream tool-call extensions", Cause: err}, Frame: frame.Metadata}, true
 			}
-			callEventExtensions := mergeOpenAIExtensionBags(nil, eventExtensions)
-			callEventExtensions = mergeOpenAIExtensionBags(callEventExtensions, callExtensions)
 			s.pending = append(s.pending, StreamToolCallDelta{
 				Index: call.Index, ChoiceIndex: choice.Index, ID: call.ID,
 				Name: call.Function.Name, ArgumentsDelta: call.Function.Arguments,
-				FunctionExtensions: call.Function.Extensions, Logprobs: logprobs,
-				Extensions: callEventExtensions, Frame: frame.Metadata,
+				FunctionExtensions: call.Function.Extensions, ToolCallExtensions: callExtensions,
+				DeltaExtensions: deltaExtensions, Logprobs: logprobs,
+				Extensions: choiceExtensions, Frame: frame.Metadata,
 			})
 		}
 	}
