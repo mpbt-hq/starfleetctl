@@ -4,6 +4,7 @@
 package modelproxy
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -152,6 +153,35 @@ func TestRunCheck_Probe_Success(t *testing.T) {
 	}
 }
 
+func TestRunCheckPreservesKnownModelsAsUnknownWhenCatalogFails(t *testing.T) {
+	root := t.TempDir()
+	cfg := &Config{Providers: []Provider{{
+		ID: "broken", BaseURL: "%", Direct: true,
+	}}}
+	state := &HealthState{Models: map[string]ModelHealth{
+		"broken/model-a": {
+			ID: "broken/model-a", Provider: "broken", Served: true,
+			Status: StatusOK, Reachable: true, CheckedAt: time.Now(),
+		},
+	}}
+	if err := WriteHealthState(root, state); err != nil {
+		t.Fatal(err)
+	}
+	report, err := runCheckWithConfig(cfg, root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Total != 1 || report.Unknown != 1 || len(report.Models) != 1 {
+		t.Fatalf("report = %+v, want one unknown model retained from the previous health state", report)
+	}
+	got := report.Models[0]
+	if got.ID != "broken/model-a" || got.Status != StatusUnknown ||
+		!strings.Contains(got.Detail, "provider catalog unavailable") ||
+		got.Reachable || got.ToolCalls != nil {
+		t.Fatalf("model health = %+v, want unknown catalog availability with stale probe data cleared", got)
+	}
+}
+
 func TestRunCheck_Probe_HardFail_404(t *testing.T) {
 	upstream := upstreamServingModels(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -174,8 +204,8 @@ func TestRunCheck_Probe_HardFail_404(t *testing.T) {
 		if mh.Status != StatusFailed {
 			t.Errorf("model %s status: %s, want %s", mh.ID, mh.Status, StatusFailed)
 		}
-		if !strings.Contains(mh.Detail, "HTTP 404") {
-			t.Errorf("detail should contain HTTP 404: %s", mh.Detail)
+		if !strings.Contains(mh.Detail, "Not found for account") || strings.Contains(mh.Detail, "HTTP 404") {
+			t.Errorf("detail should contain normalized not-found message without HTTP status: %s", mh.Detail)
 		}
 	}
 }
@@ -257,63 +287,109 @@ func TestRunCheck_Probe_TransientExhausted_Degraded(t *testing.T) {
 
 // TestProbeAgentCapability_ToolCall verifies the capability probe recognizes a
 // chat reply carrying tool_calls as tool-call capable.
+type probeTestBackend struct {
+	invoke func(context.Context, Invocation) (BackendResponse, error)
+}
+
+func (b probeTestBackend) Models(context.Context) (ModelCatalog, error) {
+	return ModelCatalog{}, nil
+}
+
+func (b probeTestBackend) Invoke(ctx context.Context, invocation Invocation) (BackendResponse, error) {
+	return b.invoke(ctx, invocation)
+}
+
+func (b probeTestBackend) Stream(context.Context, Invocation) (EventStream, error) {
+	return nil, fmt.Errorf("stream not implemented")
+}
+
 func TestProbeAgentCapability_ToolCall(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/chat/completions" {
-			w.WriteHeader(http.StatusOK)
-			w.Write([]byte(`{"data":[]}`))
-			return
+	backend := probeTestBackend{invoke: func(_ context.Context, invocation Invocation) (BackendResponse, error) {
+		if invocation.Model != "model-x" || !invocation.ReplaySafe {
+			t.Fatalf("invocation = %+v, want replay-safe model-x request", invocation)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"choices":[{"message":{"content":"","tool_calls":[{"function":{"name":"e2e_check","arguments":"{}"}}]}}]}`))
-	}))
-	defer upstream.Close()
-
-	prov := Provider{ID: "nim-proxy", BaseURL: upstream.URL, APIKey: "k", Type: "generic"}
-	got, note := probeAgentCapability(prov, "model-x", 5*time.Second)
-	if !got {
-		t.Errorf("tool_calls not detected: %s", note)
-	}
-	if note != "tool_calls ok" {
-		t.Errorf("note: %s", note)
+		if invocation.Options.ToolChoice == nil || invocation.Options.ToolChoice.Mode != "function" || invocation.Options.ToolChoice.Name != "e2e_check" {
+			t.Fatalf("tool choice = %+v, want forced e2e_check function", invocation.Options.ToolChoice)
+		}
+		if len(invocation.Tools) != 1 || invocation.Tools[0].Name != "e2e_check" {
+			t.Fatalf("tools = %+v, want e2e_check", invocation.Tools)
+		}
+		return BackendResponse{Choices: []BackendChoice{{
+			Parts: []ResponsePart{{Kind: PartToolCall, ToolCall: &ToolCall{Name: "e2e_check", Arguments: "{}"}}},
+		}}}, nil
+	}}
+	got, note := probeAgentCapability(backend, "model-x", 5*time.Second)
+	if !got || note != "tool_calls ok" {
+		t.Fatalf("probeAgentCapability = %t, %q; want true, tool_calls ok", got, note)
 	}
 }
 
-// TestProbeAgentCapability_NoToolCall verifies the capability probe flags
-// models that answer without tool_calls.
 func TestProbeAgentCapability_NoToolCall(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"choices":[{"message":{"content":"ok here is my text answer"}}]}`))
-	}))
-	defer upstream.Close()
-
-	prov := Provider{ID: "nim-proxy", BaseURL: upstream.URL, APIKey: "k"}
-	got, note := probeAgentCapability(prov, "model-x", 5*time.Second)
-	if got {
-		t.Errorf("expected no tool_calls, got tool call")
-	}
-	if !strings.Contains(note, "no tool_calls") {
-		t.Errorf("note should mention missing tool_calls: %s", note)
+	backend := probeTestBackend{invoke: func(context.Context, Invocation) (BackendResponse, error) {
+		return BackendResponse{Choices: []BackendChoice{{
+			Parts: []ResponsePart{{Kind: PartText, Text: "ok here is my text answer"}},
+		}}}, nil
+	}}
+	got, note := probeAgentCapability(backend, "model-x", 5*time.Second)
+	if got || !strings.Contains(note, "no tool_calls") {
+		t.Fatalf("probeAgentCapability = %t, %q; want no tool call", got, note)
 	}
 }
 
-// TestProbeAgentCapability_HTTPError ensures hard upstream errors surface as
-// non-capable rather than hanging or panicking.
-func TestProbeAgentCapability_HTTPError(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		w.Write([]byte(`{"error":"no account"}`))
-	}))
-	defer upstream.Close()
-
-	prov := Provider{ID: "nim-proxy", BaseURL: upstream.URL, APIKey: "k"}
-	got, note := probeAgentCapability(prov, "model-x", 5*time.Second)
-	if got {
-		t.Errorf("expected failure, got tool call")
+func TestProbeAgentCapability_ProviderError(t *testing.T) {
+	backend := probeTestBackend{invoke: func(context.Context, Invocation) (BackendResponse, error) {
+		return BackendResponse{}, ProviderError{Kind: ProviderErrorNotFound, Message: "model not found"}
+	}}
+	got, note := probeAgentCapability(backend, "model-x", 5*time.Second)
+	if got || !strings.Contains(note, "model not found") || strings.Contains(note, "HTTP") {
+		t.Fatalf("probeAgentCapability = %t, %q; want normalized provider error", got, note)
 	}
-	if !strings.Contains(note, "HTTP 404") {
-		t.Errorf("note should mention HTTP 404: %s", note)
+}
+
+func TestProbeModelUsesConfiguredTimeout(t *testing.T) {
+	timeout := 250 * time.Millisecond
+	backend := probeTestBackend{invoke: func(ctx context.Context, _ Invocation) (BackendResponse, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("probe context has no deadline")
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 || remaining > timeout {
+			t.Fatalf("probe deadline remaining = %s, want >0 and <= %s", remaining, timeout)
+		}
+		return BackendResponse{}, nil
+	}}
+	_, _, ok := probeModel(backend, Provider{}, "model-x", timeout)
+	if !ok {
+		t.Fatal("probeModel failed")
+	}
+}
+
+func TestProbeModelRetriesNormalizedProviderError(t *testing.T) {
+	calls := 0
+	backend := probeTestBackend{invoke: func(_ context.Context, invocation Invocation) (BackendResponse, error) {
+		calls++
+		if invocation.Model != "model-x" || !invocation.ReplaySafe || invocation.Options.MaxOutputTokens != 1 {
+			t.Fatalf("probe invocation = %+v, want replay-safe one-token ping", invocation)
+		}
+		if calls == 1 {
+			return BackendResponse{}, ProviderError{Kind: ProviderErrorRateLimited, Message: "rate limited", Retryable: true}
+		}
+		return BackendResponse{}, nil
+	}}
+	detail, retries, ok := probeModel(backend, Provider{MaxRetries: 1}, "model-x", 30*time.Second)
+	if !ok || retries != 1 || calls != 2 || detail != "" {
+		t.Fatalf("probeModel = (%q, %d, %t), calls=%d; want (empty, 1, true), 2 calls", detail, retries, ok, calls)
+	}
+}
+
+func TestProbeModelReportsExhaustedTransientFailure(t *testing.T) {
+	backend := probeTestBackend{invoke: func(context.Context, Invocation) (BackendResponse, error) {
+		return BackendResponse{}, ProviderError{Kind: ProviderErrorRateLimited, Message: "rate limited", Retryable: true}
+	}}
+	detail, retries, ok := probeModel(backend, Provider{MaxRetries: 1}, "model-x", 30*time.Second)
+	if ok || retries != 1 || !strings.HasPrefix(detail, "transient:") {
+		t.Fatalf("probeModel = (%q, %d, %t); want transient failure after one retry", detail, retries, ok)
 	}
 }
 
