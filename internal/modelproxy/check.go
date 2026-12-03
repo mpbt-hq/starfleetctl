@@ -3,8 +3,9 @@
 //
 // Model health check — verifies that every model served by the
 // proxied provider is actually served and, optionally, that a minimal chat
-// request succeeds. Transient upstream failures (429/5xx, timeouts,
-// gRPC-style saturation) are retried; only hard errors mark a model as failed.
+// request succeeds. Transient upstream failures (rate limits, server faults,
+// timeouts, and gRPC-style saturation) are retried; only hard errors mark a
+// model as failed.
 //
 // The persisted health state lives in .starfleet-ai/var/model-health.json and
 // is consumed by the web console (model dropdown badges) and by the
@@ -13,12 +14,9 @@
 package modelproxy
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -187,12 +185,13 @@ func runCheckWithConfig(cfg *Config, root string, probe bool) (*CheckReport, err
 		err  error
 		done bool
 	}
+	registry := cfg.backendRegistryForUse()
 	cache := make(map[string]*servedCache)
 	servedFor := func(prov Provider) ([]string, error) {
 		if c, ok := cache[prov.ID]; ok {
 			return c.ids, c.err
 		}
-		ids, err := fetchModelsRetryWithRegistry(prov, cfg.backendRegistryForUse())
+		ids, err := fetchModelsRetryWithRegistry(prov, registry)
 		cache[prov.ID] = &servedCache{ids: ids, err: err, done: true}
 		return ids, err
 	}
@@ -251,7 +250,20 @@ func runCheckWithConfig(cfg *Config, root string, probe bool) (*CheckReport, err
 			report.OK++
 			continue
 		}
-		jobs = append(jobs, probeJob{modelID: modelID, provider: provider, bareID: bareID, prov: prov})
+		backend := registry.Get(prov.ID)
+		if backend == nil {
+			err := registry.InitError(prov.ID)
+			if err == nil {
+				err = fmt.Errorf("backend adapter unavailable")
+			}
+			report.Models = append(report.Models, ModelHealth{
+				ID: modelID, Provider: provider, Served: true,
+				Status: StatusUnknown, Detail: "probe backend unavailable: " + err.Error(),
+			})
+			report.Unknown++
+			continue
+		}
+		jobs = append(jobs, probeJob{modelID: modelID, provider: provider, bareID: bareID, prov: prov, backend: backend})
 	}
 
 	// Phase 2 (parallel): chat probe + optional capability probe.
@@ -296,6 +308,7 @@ func runCheckWithConfig(cfg *Config, root string, probe bool) (*CheckReport, err
 type probeJob struct {
 	modelID, provider, bareID string
 	prov                      Provider
+	backend                   Backend
 }
 
 // runProbe performs the chat probe (and, when enabled by config, the
@@ -303,7 +316,7 @@ type probeJob struct {
 func runProbe(job probeJob, cfg *Config, at time.Time) ModelHealth {
 	mh := ModelHealth{ID: job.modelID, Provider: job.provider, Served: true, Status: StatusOK, CheckedAt: at, Reachable: false}
 	start := time.Now()
-	detail, retries, ok := probeModel(job.prov, job.bareID)
+	detail, retries, ok := probeModel(job.backend, job.prov, job.bareID)
 	mh.Retries = retries
 	mh.ProbeLatencyMS = time.Since(start).Milliseconds()
 	if !ok {
@@ -317,7 +330,7 @@ func runProbe(job probeJob, cfg *Config, at time.Time) ModelHealth {
 	}
 	mh.Reachable = true
 	if cfg.Health.CapabilityProbe {
-		toolCalls, note := probeAgentCapability(job.prov, job.bareID, probeTimeout(cfg))
+		toolCalls, note := probeAgentCapability(job.backend, job.bareID, probeTimeout(cfg))
 		mh.ToolCalls = &toolCalls
 		if note != "" && note != "tool_calls ok" {
 			mh.CapabilityNote = note
@@ -438,79 +451,43 @@ func statusOfError(err error) int {
 // text) are retried; detail is prefixed "transient:" when only those
 // persisted. Hard errors (e.g. 404 no-account, 401 auth) come back with a
 // plain detail and ok=false.
-func probeModel(prov Provider, model string) (string, int, bool) {
-	client := &http.Client{Timeout: 30 * time.Second}
-	payload, _ := json.Marshal(map[string]any{
-		"model":      model,
-		"messages":   []map[string]string{{"role": "user", "content": "ping"}},
-		"max_tokens": 1,
-		"stream":     false,
-	})
+func probeModel(backend Backend, prov Provider, model string) (string, int, bool) {
+	if backend == nil {
+		return "backend unavailable", 0, false
+	}
 	attempts := prov.MaxRetries + 1
 	if attempts < 1 {
 		attempts = 1
 	}
-	var lastFail string
 	retries := 0
-	for attempt := 1; attempt <= attempts; attempt++ {
-		req, err := http.NewRequest(http.MethodPost, prov.BaseURL+"/chat/completions", bytes.NewReader(payload))
-		if err != nil {
-			// Request construction errors are local and never transient.
-			return "request: " + err.Error(), retries, false
-		}
-		req.Header.Set("Content-Type", "application/json")
-		if prov.APIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+prov.APIKey)
-		}
-		prov.applyUpstreamHeaders(req, nil) // health probe has no client request
-		resp, err := client.Do(req)
-		if err != nil {
-			msg := err.Error()
-			if retryableError(err) {
-				if attempt < attempts {
-					lastFail = msg
-					retries++
-					time.Sleep(time.Duration(prov.RetryDelayMS) * time.Millisecond)
-					continue
-				}
-				return "transient:" + msg, retries, false
-			}
-			return msg, retries, false
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		if resp.StatusCode >= 400 {
-			errText := string(body)
-			// Client-error statuses still count as transient when the body
-			// shows a backend fault (e.g. NIM's DEGRADED function answered
-			// with 400) — the probe must report it as degraded, not failed.
-			transient := transientStatus(resp.StatusCode) || retryableErrorText(errText) || upstreamFaultText(errText)
-			if transient {
-				if attempt < attempts {
-					lastFail = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, firstLine(errText))
-					retries++
-					time.Sleep(time.Duration(prov.RetryDelayMS) * time.Millisecond)
-					continue
-				}
-				return "transient:" + fmt.Sprintf("HTTP %d: %s", resp.StatusCode, firstLine(errText)), retries, false
-			}
-			return fmt.Sprintf("HTTP %d: %s", resp.StatusCode, firstLine(errText)), retries, false
-		}
-		// 2xx — the request round-tripped. Some backends answer saturation
-		// with a 200 + error payload; treat that as transient.
-		if msg := retryableErrorText(string(body)); msg {
-			if attempt < attempts {
-				lastFail = "200 + saturation payload: " + firstLine(string(body))
-				retries++
-				time.Sleep(time.Duration(prov.RetryDelayMS) * time.Millisecond)
-				continue
-			}
-			return "transient:200 + saturation payload: " + firstLine(string(body)), retries, false
-		}
-		return "", retries, true
+	invocation := Invocation{
+		Model: model,
+		Messages: []BackendMessage{{
+			Role: "user",
+			Parts: []InputPart{{Kind: PartText, Text: "ping"}},
+		}},
+		Options:    GenerationOptions{MaxOutputTokens: 1},
+		ReplaySafe: true,
 	}
-	if lastFail != "" {
-		return "transient:" + lastFail, retries, false
+	for attempt := 1; attempt <= attempts; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_, err := backend.Invoke(ctx, invocation)
+		cancel()
+		if err == nil {
+			return "", retries, true
+		}
+		message := firstLine(err.Error())
+		if !retryableError(err) {
+			return message, retries, false
+		}
+		if attempt == attempts {
+			return "transient:" + message, retries, false
+		}
+		retries++
+		delay := time.Duration(prov.RetryDelayMS) * time.Millisecond
+		if delay > 0 {
+			time.Sleep(delay)
+		}
 	}
 	return "transient:request failed", retries, false
 }
@@ -523,55 +500,46 @@ func probeTimeout(cfg *Config) time.Duration {
 	return 30 * time.Second
 }
 
-// capabilityTestTool is a minimal tool definition used to probe whether the
-// model supports tool-calling (the base requirement for opencode agents).
-const capabilityTestTool = `[{"type":"function","function":{"name":"e2e_check","description":"end-to-end capability probe","parameters":{"type":"object","properties":{}}}}]`
-
-// probeAgentCapability sends a chat request that forces a tool call and
-// reports whether the model replied with tool_calls. It complements the
-// reachability probe: a model may answer "ping" fine but still be unusable by
-// opencode agents if it cannot emit tool calls.
-func probeAgentCapability(prov Provider, model string, timeout time.Duration) (toolCalls bool, note string) {
-	client := &http.Client{Timeout: timeout}
-	payload, _ := json.Marshal(map[string]any{
-		"model": model,
-		"messages": []map[string]string{
-			{"role": "user", "content": "call_e2e_check"},
+// probeAgentCapability sends a transport-neutral invocation that forces a
+// tool call and reports whether the model returned one.
+func probeAgentCapability(backend Backend, model string, timeout time.Duration) (toolCalls bool, note string) {
+	if backend == nil {
+		return false, "backend unavailable"
+	}
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	response, err := backend.Invoke(ctx, Invocation{
+		Model: model,
+		Messages: []BackendMessage{{
+			Role: "user",
+			Parts: []InputPart{{Kind: PartText, Text: "call_e2e_check"}},
+		}},
+		Tools: []ToolDefinition{{
+			Type: "function", Name: "e2e_check",
+			Description: "end-to-end capability probe",
+			Parameters: map[string]any{"type": "object", "properties": map[string]any{}},
+		}},
+		Options: GenerationOptions{
+			MaxOutputTokens: 2000,
+			ToolChoice:      &ToolChoice{Mode: "function", Name: "e2e_check"},
 		},
-		"tools":      json.RawMessage(capabilityTestTool),
-		"max_tokens": 2000,
-		"stream":     false,
+		ReplaySafe: true,
 	})
-	req, err := http.NewRequest(http.MethodPost, prov.BaseURL+"/chat/completions", bytes.NewReader(payload))
 	if err != nil {
-		return false, "request: " + err.Error()
+		return false, firstLine(err.Error())
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if prov.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+prov.APIKey)
+	for _, choice := range response.Choices {
+		for _, part := range choice.Parts {
+			if part.Kind == PartToolCall && part.ToolCall != nil {
+				return true, "tool_calls ok"
+			}
+		}
 	}
-	prov.applyUpstreamHeaders(req, nil)
-	resp, err := client.Do(req)
-	if err != nil {
-		return false, "request failed: " + firstLine(err.Error())
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode >= 400 {
-		return false, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, firstLine(string(body)))
-	}
-	var parsed struct {
-		Choices []struct {
-			Message struct {
-				ToolCalls []any `json:"tool_calls"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return false, "unparseable reply"
-	}
-	for _, c := range parsed.Choices {
-		if len(c.Message.ToolCalls) > 0 {
+	for _, part := range response.Parts {
+		if part.Kind == PartToolCall && part.ToolCall != nil {
 			return true, "tool_calls ok"
 		}
 	}
