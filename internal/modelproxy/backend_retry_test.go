@@ -226,3 +226,49 @@ func TestRetryMiddlewareStopsWhenContextIsCancelled(t *testing.T) {
 		t.Fatalf("Models calls = %d, want 1", calls)
 	}
 }
+
+
+func TestRetryMiddlewareReturnsTerminalFailureWhenRetrySetupFails(t *testing.T) {
+	streamCalls := 0
+	backend := &retryTestBackend{
+		streamFn: func(context.Context, Invocation) (EventStream, error) {
+			streamCalls++
+			if streamCalls == 1 {
+				return &retryTestEventStream{events: []StreamEvent{
+					StreamStarted{ID: "initial-attempt"},
+					StreamFailed{Error: ProviderError{Kind: ProviderErrorUnavailable, Message: "initial failure", Retryable: true}},
+				}}, nil
+			}
+			return nil, ProviderError{Kind: ProviderErrorUnavailable, Message: "retry setup failed", Retryable: true}
+		},
+	}
+	wrapped := WrapBackend(backend, RetryMiddleware(RetryPolicy{MaxAttempts: 2}))
+	stream, err := wrapped.Stream(context.Background(), Invocation{ReplaySafe: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+
+	first, err := stream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, ok := first.(StreamStarted)
+	if !ok || started.ID != "initial-attempt" {
+		t.Fatalf("first event = %#v, want initial attempt start", first)
+	}
+	second, err := stream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed, ok := second.(StreamFailed)
+	if !ok || failed.Error.Message != "retry setup failed" {
+		t.Fatalf("second event = %#v, want terminal retry setup failure", second)
+	}
+	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
+		t.Fatalf("terminal Recv error = %v, want EOF", err)
+	}
+	if streamCalls != 2 {
+		t.Fatalf("stream calls = %d, want initial attempt plus one retry", streamCalls)
+	}
+}

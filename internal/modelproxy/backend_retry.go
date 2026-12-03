@@ -230,16 +230,20 @@ func (s *retryingEventStream) Recv() (StreamEvent, error) {
 		case StreamFailed:
 			if !s.committed && s.invocation.ReplaySafe && typed.Error.Retryable && s.attempts < s.maxAttempts {
 				retryErr, providerErr := s.retry(typed.Error)
-				if retryErr == nil {
+				if retryErr == nil && providerErr == nil {
 					continue
 				}
 				s.terminal = true
-				s.preContent = nil
 				if providerErr != nil {
+					s.pending = append(s.pending, s.preContent...)
+					s.preContent = nil
 					s.pending = append(s.pending, StreamFailed{Error: *providerErr})
 					continue
 				}
-				return nil, retryErr
+				s.pending = append(s.pending, s.preContent...)
+				s.preContent = nil
+				s.pendingErr = retryErr
+				continue
 			}
 			s.terminal = true
 			s.pending = append(s.pending, s.preContent...)
