@@ -101,9 +101,9 @@ func TestOpenAIBackendStreamPreservesChoiceIndicesAndSSEMetadata(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, ": keepalive\r\n")
 		fmt.Fprint(w, "event: completion\r\nid: evt-1\r\nretry: 1500\r\n")
-		fmt.Fprint(w, "data: {\"id\":\"stream-multi\",\"model\":\"model-a\",\"created\":456,\"object\":\"chat.completion.chunk\",\"system_fingerprint\":\"fp-stream\",\"service_tier\":\"flex\",\"provider_chunk\":{\"mode\":\"x\"},\"choices\":[{\"index\":2,\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://example.invalid/frame.png\"}}],\"tool_calls\":[{\"index\":1,\"id\":\"call-2\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]}},{\"index\":0,\"delta\":{\"content\":\"zero\"}}]}\r\n\r\n")
+		fmt.Fprint(w, "data: {\"id\":\"stream-multi\",\"model\":\"model-a\",\"created\":456,\"object\":\"chat.completion.chunk\",\"system_fingerprint\":\"fp-stream\",\"service_tier\":\"flex\",\"provider_chunk\":{\"mode\":\"x\"},\"choices\":[{\"index\":2,\"delta\":{\"vendor_delta\":{\"phase\":\"delta\"},\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://example.invalid/frame.png\"}}],\"tool_calls\":[{\"index\":1,\"id\":\"call-2\",\"provider_call_delta\":{\"trace\":\"delta-call\"},\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]}},{\"index\":0,\"delta\":{\"content\":\"zero\"}}]}\r\n\r\n")
 		fmt.Fprint(w, "event: finish\r\nid: evt-2\r\n")
-		fmt.Fprint(w, "data: {\"provider_finish_chunk\":{\"mode\":\"last\"},\"choices\":[{\"index\":2,\"finish_reason\":\"tool_calls\",\"vendor_choice_finish\":{\"rank\":2}},{\"index\":0,\"finish_reason\":\"stop\"}]}\r\n\r\n")
+		fmt.Fprint(w, "data: {\"provider_finish_chunk\":{\"mode\":\"last\"},\"choices\":[{\"index\":2,\"finish_reason\":\"tool_calls\",\"vendor_choice_finish\":{\"rank\":2},\"logprobs\":{\"content\":[{\"token\":\"hi\"}]}},{\"index\":0,\"finish_reason\":\"stop\"}]}\r\n\r\n")
 		fmt.Fprint(w, "id: evt-done\r\ndata: [DONE]\r\n\r\n")
 	}))
 	stream, err := backend.Stream(context.Background(), Invocation{Model: "model-a"})
@@ -145,11 +145,14 @@ func TestOpenAIBackendStreamPreservesChoiceIndicesAndSSEMetadata(t *testing.T) {
 		t.Fatalf("stream start frame/extensions = %+v", started)
 	}
 	if len(contents) != 3 || contents[0].Index != 2 || contents[1].Index != 2 ||
-		contents[2].Index != 0 || contents[1].Part.Kind != PartImage {
-		t.Fatalf("content choice indices/parts = %+v", contents)
+		contents[2].Index != 0 || contents[1].Part.Kind != PartImage ||
+		contents[0].Extensions[ExtensionNamespaceOpenAICompatible]["vendor_delta"] == nil {
+		t.Fatalf("content choice indices/parts/extensions = %+v", contents)
 	}
-	if len(toolCalls) != 1 || toolCalls[0].ChoiceIndex != 2 || toolCalls[0].Index != 1 {
-		t.Fatalf("tool-call indices = %+v", toolCalls)
+	if len(toolCalls) != 1 || toolCalls[0].ChoiceIndex != 2 || toolCalls[0].Index != 1 ||
+		toolCalls[0].Extensions[ExtensionNamespaceOpenAICompatible]["vendor_delta"] == nil ||
+		toolCalls[0].Extensions[ExtensionNamespaceOpenAICompatible]["provider_call_delta"] == nil {
+		t.Fatalf("tool-call indices/extensions = %+v", toolCalls)
 	}
 	if completed == nil || completed.FinishReason != "stop" || len(completed.Choices) != 2 ||
 		completed.Choices[0].Index != 0 || completed.Choices[0].FinishReason != "stop" ||
@@ -157,6 +160,7 @@ func TestOpenAIBackendStreamPreservesChoiceIndicesAndSSEMetadata(t *testing.T) {
 		t.Fatalf("stream completion choices = %+v", completed)
 	}
 	if completed.Choices[1].Extensions[ExtensionNamespaceOpenAICompatible]["vendor_choice_finish"] == nil ||
+		completed.Choices[1].Extensions[ExtensionNamespaceOpenAICompatible]["logprobs"] == nil ||
 		completed.Extensions[ExtensionNamespaceOpenAICompatible]["provider_finish_chunk"] == nil ||
 		completed.Frame.ID != "evt-done" {
 		t.Fatalf("completion extensions/frame = %+v", completed)

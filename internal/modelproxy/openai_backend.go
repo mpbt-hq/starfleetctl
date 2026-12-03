@@ -1099,7 +1099,7 @@ func (s *openAIEventStream) decodeFrame(frame openAISSEFrame) (StreamEvent, bool
 			s.terminal = true
 			return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream choice", Cause: err}, Frame: frame.Metadata}, true
 		}
-		choiceExtensions, err := decodeOpenAIExtensions(rawChoice, "index", "finish_reason", "delta", "logprobs")
+		choiceExtensions, err := decodeOpenAIExtensions(rawChoice, "index", "finish_reason", "delta")
 		if err != nil {
 			s.pending = nil
 			s.terminal = true
@@ -1113,16 +1113,17 @@ func (s *openAIEventStream) decodeFrame(frame openAISSEFrame) (StreamEvent, bool
 			s.finishReasons[choice.Index] = *choice.FinishReason
 			s.finishExtensions[choice.Index] = choiceExtensions
 		}
+		deltaExtensions, err := decodeOpenAIExtensions(choice.Delta, "content", "tool_calls")
+		if err != nil {
+			s.pending = nil
+			s.terminal = true
+			return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream delta extensions", Cause: err}, Frame: frame.Metadata}, true
+		}
+		eventExtensions := mergeOpenAIExtensionBags(nil, choiceExtensions)
+		eventExtensions = mergeOpenAIExtensionBags(eventExtensions, deltaExtensions)
 		var delta struct {
-			Content   json.RawMessage `json:"content"`
-			ToolCalls []struct {
-				Index    int    `json:"index"`
-				ID       string `json:"id"`
-				Function struct {
-					Name      string `json:"name"`
-					Arguments string `json:"arguments"`
-				} `json:"function"`
-			} `json:"tool_calls"`
+			Content   json.RawMessage   `json:"content"`
+			ToolCalls []json.RawMessage `json:"tool_calls"`
 		}
 		if len(choice.Delta) > 0 && !bytes.Equal(choice.Delta, []byte("null")) {
 			if err := json.Unmarshal(choice.Delta, &delta); err != nil {
@@ -1140,15 +1141,36 @@ func (s *openAIEventStream) decodeFrame(frame openAISSEFrame) (StreamEvent, bool
 			}
 			for _, part := range parts {
 				s.pending = append(s.pending, StreamContentDelta{
-					Index: choice.Index, Part: part, Extensions: choiceExtensions, Frame: frame.Metadata,
+					Index: choice.Index, Part: part, Extensions: eventExtensions, Frame: frame.Metadata,
 				})
 			}
 		}
-		for _, call := range delta.ToolCalls {
+		for _, rawCall := range delta.ToolCalls {
+			var call struct {
+				Index    int    `json:"index"`
+				ID       string `json:"id"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			}
+			if err := json.Unmarshal(rawCall, &call); err != nil {
+				s.pending = nil
+				s.terminal = true
+				return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream tool-call delta", Cause: err}, Frame: frame.Metadata}, true
+			}
+			callExtensions, err := decodeOpenAIExtensions(rawCall, "index", "id", "function")
+			if err != nil {
+				s.pending = nil
+				s.terminal = true
+				return StreamFailed{Error: ProviderError{Kind: ProviderErrorProtocol, Message: "decode provider stream tool-call extensions", Cause: err}, Frame: frame.Metadata}, true
+			}
+			callEventExtensions := mergeOpenAIExtensionBags(nil, eventExtensions)
+			callEventExtensions = mergeOpenAIExtensionBags(callEventExtensions, callExtensions)
 			s.pending = append(s.pending, StreamToolCallDelta{
 				Index: call.Index, ChoiceIndex: choice.Index, ID: call.ID,
 				Name: call.Function.Name, ArgumentsDelta: call.Function.Arguments,
-				Extensions: choiceExtensions, Frame: frame.Metadata,
+				Extensions: callEventExtensions, Frame: frame.Metadata,
 			})
 		}
 	}
