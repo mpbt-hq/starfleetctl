@@ -134,8 +134,9 @@ func (c *Config) ModelListFor(prov Provider) []string {
 				Data []struct {
 					ID string `json:"id"`
 				} `json:"data"`
+				Error string `json:"error"`
 			}
-			if decodeErr := jsonDecode(resp, &out); decodeErr == nil {
+			if decodeErr := jsonDecode(resp, &out); decodeErr == nil && out.Error == "" {
 				var ids []string
 				for _, m := range out.Data {
 					if m.ID != "" {
@@ -334,9 +335,10 @@ func proxyModelInfosViaLocal(cfg *Config, prov Provider) ([]ModelInfo, bool) {
 		return nil, false
 	}
 	var out struct {
-		Data []ModelInfo `json:"data"`
+		Data  []ModelInfo `json:"data"`
+		Error string      `json:"error"`
 	}
-	if err := jsonDecode(resp, &out); err != nil {
+	if err := jsonDecode(resp, &out); err != nil || out.Error != "" {
 		return nil, false
 	}
 	return out.Data, true

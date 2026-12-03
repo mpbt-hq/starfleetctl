@@ -737,6 +737,15 @@ func (p *Proxy) providerModelInfo(prov Provider) []ModelInfo {
 	return cloneModelInfos(infos)
 }
 
+// providerModelError returns the discovery error associated with the
+// current cached provider catalog, if any. Call providerModelInfo first so
+// the cache entry is populated or refreshed.
+func (p *Proxy) providerModelError(providerID string) error {
+	p.catalogMu.RLock()
+	defer p.catalogMu.RUnlock()
+	return p.catalogs[providerID].err
+}
+
 // fetchModels queries an upstream OpenAI-compatible /models endpoint and
 // returns the model ids.
 func fetchModels(prov Provider) ([]string, error) {
@@ -815,6 +824,7 @@ func (p *Proxy) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	providerID := r.URL.Query().Get("provider")
 	data := []ModelInfo{}
+	providerErrors := make(map[string]string)
 
 	// Add provider models
 	for _, prov := range p.cfg.Providers {
@@ -835,15 +845,27 @@ func (p *Proxy) handleModels(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
+		infos := p.providerModelInfo(prov)
+		if err := p.providerModelError(prov.ID); err != nil {
+			providerErrors[prov.ID] = err.Error()
+		}
 		// Apply the provider's model filter to the models this proxy serves.
-		filtered := applyModelFilter(prov, p.providerModelInfo(prov))
+		filtered := applyModelFilter(prov, infos)
 		for _, m := range filtered {
 			m.OwnedBy = prov.ID
 			data = append(data, m)
 		}
 	}
 
-	writeJSON(w, map[string]any{"object": "list", "data": data})
+	response := map[string]any{"object": "list", "data": data}
+	if providerID != "" {
+		if err := providerErrors[providerID]; err != "" {
+			response["error"] = err
+		}
+	} else if len(providerErrors) > 0 {
+		response["errors"] = providerErrors
+	}
+	writeJSON(w, response)
 }
 
 // handleMetaModels handles GET /v1/meta-models — list all strategies.

@@ -145,3 +145,20 @@ func TestProviderCatalogSnapshotPreservesErrorsAndProviderOwnership(t *testing.T
 		t.Fatalf("provider error = %v, want original error", got)
 	}
 }
+
+func TestLoadProviderCatalogPreservesLocalProxyDiscoveryErrors(t *testing.T) {
+	cfg := &Config{Providers: []Provider{{ID: "broken", BaseURL: "%"}}}
+	cfg.backendRegistry = NewBackendRegistry(cfg.Providers)
+	proxy := New(cfg)
+	server := httptest.NewServer(proxy.Handler())
+	defer server.Close()
+	cfg.ListenAddr = strings.TrimPrefix(server.URL, "http://")
+
+	catalog := cfg.LoadProviderCatalog()
+	if err := cfg.ProviderErrorFromCatalog(catalog, "broken"); err == nil {
+		t.Fatal("local proxy empty model list hid the provider discovery error")
+	}
+	if infos := cfg.ModelInfosFromCatalog(catalog); len(infos) != 0 {
+		t.Fatalf("model infos = %#v, want no models from the failed provider", infos)
+	}
+}
