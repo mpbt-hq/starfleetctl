@@ -128,10 +128,12 @@ const (
 // ToolDefinition describes a callable tool independently of a provider's
 // request schema.
 type ToolDefinition struct {
-	Name        string
-	Description string
-	Parameters  map[string]any
-	Extensions  ExtensionBag
+	Type           string
+	Name           string
+	Description    string
+	Parameters     map[string]any
+	Extensions     ExtensionBag
+	ToolExtensions ExtensionBag
 }
 
 // ToolCall is a normalized tool invocation returned by a backend.
