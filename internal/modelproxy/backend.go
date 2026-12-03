@@ -305,11 +305,12 @@ func (StreamStarted) IsStreamEvent() {}
 // StreamContentDelta carries incremental content. Index is the completion
 // choice index, not the content-part index.
 type StreamContentDelta struct {
-	Index      int
-	Part       ResponsePart
-	Logprobs   any
-	Extensions ExtensionBag
-	Frame      StreamFrameMetadata
+	Index           int
+	Part            ResponsePart
+	Logprobs        any
+	Extensions      ExtensionBag
+	DeltaExtensions ExtensionBag
+	Frame           StreamFrameMetadata
 }
 
 func (StreamContentDelta) IsStreamEvent() {}
@@ -323,7 +324,9 @@ type StreamToolCallDelta struct {
 	Name               string
 	ArgumentsDelta     string
 	FunctionExtensions ExtensionBag
-	Logprobs            any
+	ToolCallExtensions ExtensionBag
+	DeltaExtensions    ExtensionBag
+	Logprobs           any
 	Extensions         ExtensionBag
 	Frame              StreamFrameMetadata
 }
