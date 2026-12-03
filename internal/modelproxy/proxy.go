@@ -172,6 +172,7 @@ type Proxy struct {
 	cacheAt   map[string]time.Time
 	tracker   *shipTracker
 	mux       *http.ServeMux
+	backends  map[string]Backend
 
 	// Saturation gate per provider: when a provider returns 429/saturation,
 	// subsequent requests wait behind a single cooldown timer that respects
@@ -219,6 +220,19 @@ func New(cfg *Config) *Proxy {
 		sat:             map[string]*saturationState{},
 		strategies:      map[string]*StrategyState{},
 		sessionAffinity: &SessionAffinity{mapping: make(map[string]string)},
+		backends:        make(map[string]Backend, len(cfg.Providers)),
+	}
+	for i := range cfg.Providers {
+		prov := &cfg.Providers[i]
+		if prov.isVirtual() {
+			continue
+		}
+		backend, err := newProviderBackend(prov)
+		if err != nil {
+			p.logf("provider %s: cannot initialize backend adapter: %v", prov.ID, err)
+			continue
+		}
+		p.backends[prov.ID] = backend
 	}
 	p.mux = http.NewServeMux()
 	p.mux.HandleFunc("/v1/models", p.handleModels)
@@ -1307,7 +1321,12 @@ func (p *Proxy) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ship := shipFromRequest(r.Header.Get("Authorization"))
-	p.forwardChat(w, r, prov, upstreamModel, body, isStreamingRequest(body), ship, req.Model, effectiveLimit, sessionID)
+	streaming := isStreamingRequest(body)
+	if !streaming && p.backends[prov.ID] != nil {
+		p.forwardChatUnary(w, r, prov, upstreamModel, body, ship, req.Model, effectiveLimit, sessionID)
+		return
+	}
+	p.forwardChat(w, r, prov, upstreamModel, body, streaming, ship, req.Model, effectiveLimit, sessionID)
 }
 
 // forwardChat performs the (possibly retried) upstream chat request and
