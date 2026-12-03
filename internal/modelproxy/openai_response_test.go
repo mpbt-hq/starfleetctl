@@ -160,7 +160,7 @@ func TestOpenAIBackendStreamPreservesChoiceIndicesAndSSEMetadata(t *testing.T) {
 		t.Fatalf("stream completion choices = %+v", completed)
 	}
 	if completed.Choices[1].Extensions[ExtensionNamespaceOpenAICompatible]["vendor_choice_finish"] == nil ||
-		completed.Choices[1].Extensions[ExtensionNamespaceOpenAICompatible]["logprobs"] == nil ||
+		completed.Choices[1].Logprobs == nil ||
 		completed.Extensions[ExtensionNamespaceOpenAICompatible]["provider_finish_chunk"] == nil ||
 		completed.Frame.ID != "evt-done" {
 		t.Fatalf("completion extensions/frame = %+v", completed)
