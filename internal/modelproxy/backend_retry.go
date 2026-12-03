@@ -12,9 +12,9 @@ import (
 // RetryPolicy controls transport-independent retries around a Backend.
 // MaxAttempts includes the initial attempt.
 type RetryPolicy struct {
-	MaxAttempts int
-	BaseDelay   time.Duration
-	MaxDelay    time.Duration
+	MaxAttempts       int
+	BaseDelay         time.Duration
+	MaxDelay          time.Duration
 	MaxBufferedEvents int
 }
 
@@ -152,21 +152,21 @@ func waitRetry(ctx context.Context, delay time.Duration) error {
 }
 
 type retryingEventStream struct {
-	ctx        context.Context
-	backend    Backend
-	invocation Invocation
-	policy     RetryPolicy
-	maxAttempts int
-	attempts   int
+	ctx               context.Context
+	backend           Backend
+	invocation        Invocation
+	policy            RetryPolicy
+	maxAttempts       int
+	attempts          int
 	maxBufferedEvents int
-	current    EventStream
-	preContent []StreamEvent
-	pending    []StreamEvent
-	pendingErr error
-	errSent    bool
-	committed  bool
-	terminal   bool
-	closed     bool
+	current           EventStream
+	preContent        []StreamEvent
+	pending           []StreamEvent
+	pendingErr        error
+	errSent           bool
+	committed         bool
+	terminal          bool
+	closed            bool
 }
 
 func (s *retryingEventStream) Close() error {
