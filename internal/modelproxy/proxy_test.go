@@ -1177,3 +1177,87 @@ func TestMetaModelVirtualEndpoint(t *testing.T) {
 		t.Fatalf("upstream model requests = %v, want [m1 m1 m2]", *got)
 	}
 }
+
+// TestChatStrategyFailoverResetsProviderRetryBudget verifies the unary
+// strategy ordering: try the alternate model before retrying the original
+// provider, then reset the retry budget for the new target. If no further
+// strategy model is available, the new target still gets its remaining retry.
+func TestChatStrategyFailoverResetsProviderRetryBudget(t *testing.T) {
+	var mu sync.Mutex
+	var gotTargets []string
+	attemptsByTarget := make(map[string]int)
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": "m1"}, {"id": "m2"}}})
+			return
+		}
+		var provider string
+		switch r.Header.Get("Authorization") {
+		case "Bearer first-key":
+			provider = "first"
+		case "Bearer second-key":
+			provider = "second"
+		default:
+			t.Errorf("unexpected provider Authorization header %q", r.Header.Get("Authorization"))
+		}
+		var request struct {
+			Model string `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode chat request: %v", err)
+			return
+		}
+		target := provider + "/" + request.Model
+		mu.Lock()
+		attemptsByTarget[target]++
+		gotTargets = append(gotTargets, target)
+		mu.Unlock()
+
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":{"message":"upstream unavailable","type":"server_error"}}`)
+	})
+	srv := httptest.NewServer(upstream)
+	t.Cleanup(srv.Close)
+	cfg := &Config{
+		ListenAddr: "127.0.0.1:1",
+		Providers: []Provider{
+			{ID: "first", Name: "First", BaseURL: srv.URL, APIKey: "first-key", MaxRetries: 2, RetryDelayMS: 0},
+			{ID: "second", Name: "Second", BaseURL: srv.URL, APIKey: "second-key", MaxRetries: 1, RetryDelayMS: 0},
+			{ID: "meta-model", Name: "Meta Models", Type: typeMetaModel},
+		},
+		Strategies: []config.ModelProxyStrategy{{
+			ID: "heavy", Strategy: "fallback",
+			Models: []config.ModelProxyStrategyModel{
+				{ID: "m1", Provider: "first", Priority: 1},
+				{ID: "m2", Provider: "second", Priority: 2},
+			},
+		}},
+	}
+	p := New(cfg)
+	resp := postChat(t, p, "heavy", false)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, want 503 after the replacement provider exhausts its own retry budget: %s", resp.StatusCode, body)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), gotTargets...)
+	mu.Unlock()
+	want := []string{"first/m1", "second/m2", "second/m2"}
+	if len(got) != len(want) {
+		t.Fatalf("upstream targets = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("upstream targets = %v, want %v", got, want)
+		}
+	}
+	if attemptsByTarget["first/m1"] != 1 || attemptsByTarget["second/m2"] != 2 {
+		t.Fatalf("attempts by target = %+v, want first/m1=1 and second/m2=2", attemptsByTarget)
+	}
+	stats := p.tracker.snapshot()
+	if len(stats) != 1 || stats[0].Retries != 1 || stats[0].Successes != 0 || stats[0].Failures != 1 {
+		t.Fatalf("tracker stats = %+v, want one failed replacement attempt after one retry", stats)
+	}
+}
