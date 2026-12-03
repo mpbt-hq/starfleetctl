@@ -264,7 +264,7 @@ type openAIChatRequest struct {
 	MaxCompletionTokens int             `json:"max_completion_tokens,omitempty"`
 	Temperature         *float64        `json:"temperature,omitempty"`
 	TopP                *float64        `json:"top_p,omitempty"`
-	Stop                []string        `json:"stop,omitempty"`
+	Stop                openAIStop        `json:"stop,omitempty"`
 	Seed                *int64          `json:"seed,omitempty"`
 	N                   *int            `json:"n,omitempty"`
 	FrequencyPenalty    *float64        `json:"frequency_penalty,omitempty"`
@@ -281,6 +281,28 @@ type openAIChatRequest struct {
 	ServiceTier         string          `json:"service_tier,omitempty"`
 	Store               *bool           `json:"store,omitempty"`
 	Metadata            map[string]any  `json:"metadata,omitempty"`
+}
+
+
+type openAIStop []string
+
+func (s *openAIStop) UnmarshalJSON(data []byte) error {
+	data = bytes.TrimSpace(data)
+	if bytes.Equal(data, []byte("null")) {
+		*s = nil
+		return nil
+	}
+	var values []string
+	if err := json.Unmarshal(data, &values); err == nil {
+		*s = openAIStop(values)
+		return nil
+	}
+	var value string
+	if err := json.Unmarshal(data, &value); err == nil {
+		*s = openAIStop{value}
+		return nil
+	}
+	return fmt.Errorf("stop must be a string or an array of strings")
 }
 
 type openAIMessage struct {
@@ -322,8 +344,18 @@ type openAIImageURL struct {
 }
 
 type openAITool struct {
-	Type     string              `json:"type"`
-	Function openAIToolDefinition `json:"function"`
+	Type       string              `json:"type"`
+	Function   openAIToolDefinition `json:"function"`
+	Extensions ExtensionBag        `json:"-"`
+}
+
+func (t openAITool) MarshalJSON() ([]byte, error) {
+	type plain openAITool
+	body, err := json.Marshal(plain(t))
+	if err != nil {
+		return nil, err
+	}
+	return mergeOpenAIExtensionObject(body, t.Extensions)
 }
 
 type openAIToolDefinition struct {
@@ -468,7 +500,7 @@ func openAIRequest(inv Invocation, stream bool) (openAIChatRequest, error) {
 		Model: inv.Model, Stream: stream, MaxTokens: inv.Options.MaxOutputTokens,
 		MaxCompletionTokens: inv.Options.MaxCompletionTokens,
 		Temperature: inv.Options.Temperature, TopP: inv.Options.TopP,
-		Stop: append([]string(nil), inv.Options.Stop...), Seed: inv.Options.Seed,
+		Stop: openAIStop(append([]string(nil), inv.Options.Stop...)), Seed: inv.Options.Seed,
 		N: inv.Options.N, FrequencyPenalty: inv.Options.FrequencyPenalty,
 		PresencePenalty: inv.Options.PresencePenalty, LogitBias: inv.Options.LogitBias,
 		User: inv.Options.User, ResponseFormat: inv.Options.ResponseFormat,
@@ -495,9 +527,16 @@ func openAIRequest(inv Invocation, stream bool) (openAIChatRequest, error) {
 		out.Messages = append(out.Messages, wire)
 	}
 	for _, tool := range inv.Tools {
+		typeName := tool.Type
+		if typeName == "" {
+			typeName = "function"
+		}
 		out.Tools = append(out.Tools, openAITool{
-			Type: "function",
-			Function: openAIToolDefinition{Name: tool.Name, Description: tool.Description, Parameters: tool.Parameters, Extensions: tool.Extensions},
+			Type: typeName, Extensions: tool.ToolExtensions,
+			Function: openAIToolDefinition{
+				Name: tool.Name, Description: tool.Description, Parameters: tool.Parameters,
+				Extensions: tool.Extensions,
+			},
 		})
 	}
 	return out, nil
@@ -516,6 +555,10 @@ func encodeOpenAIInputParts(parts []InputPart) (any, error) {
 		case PartText:
 			encoded = append(encoded, openAIContentPart{Type: "text", Text: part.Text, Extensions: part.Extensions})
 		case PartImage:
+			if _, ok := part.Extensions[ExtensionNamespaceOpenAICompatible]["image_url"]; ok {
+				encoded = append(encoded, openAIContentPart{Type: "image_url", Extensions: part.Extensions})
+				continue
+			}
 			imageURL := part.URI
 			if imageURL == "" && len(part.Data) > 0 && part.MIMEType != "" {
 				imageURL = "data:" + part.MIMEType + ";base64," + base64.StdEncoding.EncodeToString(part.Data)
