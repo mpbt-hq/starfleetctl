@@ -248,3 +248,38 @@ func TestProviderRetryDelayPrefersRetryAfter(t *testing.T) {
 		t.Fatalf("retry delay = %s, want configured provider delay", got)
 	}
 }
+
+func TestUnaryProxyExecutionPolicyHonorsRetryAfter(t *testing.T) {
+	provider := &Provider{ID: "test", RetryDelayMS: 100}
+	p := &Proxy{}
+	decision := p.newUnaryProxyExecutionPolicy(nil, "", "model", "Enterprise").onFailure(
+		unaryExecutionTarget{provider: provider},
+		ProviderError{Kind: ProviderErrorUnavailable, Retryable: true, RetryAfter: 2 * time.Second},
+		1, 2,
+	)
+	if !decision.retry || !decision.wait {
+		t.Fatalf("retry decision = %+v, want retry with wait", decision)
+	}
+	if decision.delay != 2*time.Second {
+		t.Fatalf("retry delay = %s, want Retry-After 2s", decision.delay)
+	}
+}
+
+func TestUnaryProxyExecutionPolicySaturationUsesCooldownGate(t *testing.T) {
+	provider := &Provider{ID: "test", RetryDelayMS: 100}
+	p := &Proxy{logger: log.New(io.Discard, "", 0)}
+	decision := p.newUnaryProxyExecutionPolicy(nil, "", "model", "Enterprise").onFailure(
+		unaryExecutionTarget{provider: provider},
+		ProviderError{Kind: ProviderErrorRateLimited, Retryable: true, RetryAfter: 3 * time.Second},
+		1, 2,
+	)
+	if !decision.retry || decision.wait || decision.delay != 0 {
+		t.Fatalf("saturation decision = %+v, want retry through cooldown gate without retry sleep", decision)
+	}
+	p.satMu.Lock()
+	state := p.sat[provider.ID]
+	p.satMu.Unlock()
+	if state == nil || state.retryAfter != 3*time.Second {
+		t.Fatalf("saturation state = %+v, want 3s Retry-After cooldown", state)
+	}
+}
