@@ -56,3 +56,30 @@ func providerRetryDelay(prov *Provider, providerErr ProviderError) time.Duration
 	}
 	return time.Duration(prov.RetryDelayMS) * time.Millisecond
 }
+
+type strategyFailoverTarget struct {
+	provider     *Provider
+	model        string
+	contextLimit int
+}
+
+func (p *Proxy) nextStrategyTargetAfterFailure(strategy *StrategyState, currentModel, requestedModel, sessionID string) (strategyFailoverTarget, bool) {
+	p.checkCircuitBreaker(strategy, currentModel)
+	strategy.mu.Lock()
+	if breaker := strategy.CircuitBreakers[currentModel]; breaker != nil {
+		breaker.mu.Lock()
+		breaker.State = CircuitBreakerOpen
+		breaker.LastStateChange = time.Now()
+		breaker.mu.Unlock()
+	}
+	strategy.mu.Unlock()
+
+	nextModel, nextProvider, routeErr := p.routeStrategyModel(strategy, sessionID, requestedModel)
+	if routeErr != nil || nextProvider == nil || nextModel == currentModel {
+		return strategyFailoverTarget{}, false
+	}
+	return strategyFailoverTarget{
+		provider: nextProvider, model: nextModel,
+		contextLimit: p.strategyModelContextLimit(strategy, nextModel),
+	}, true
+}
