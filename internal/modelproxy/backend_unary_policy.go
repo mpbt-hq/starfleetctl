@@ -6,7 +6,6 @@ package modelproxy
 import (
 	"context"
 	"fmt"
-	"time"
 )
 
 // newUnaryProxyExecutionPolicy supplies provider retry and strategy failover
@@ -38,27 +37,18 @@ func (p *Proxy) newUnaryProxyExecutionPolicy(strat *StrategyState, sessionID, re
 				shouldReroute := strat != nil && (isSaturation || isServerError || isUpstreamFault || isNotFound)
 				if shouldReroute {
 					p.logf("%s/%s: provider failure on model %s — trying next model in strategy %s", ship, target.provider.ID, target.model, strat.Name)
-					p.checkCircuitBreaker(strat, target.model)
-					strat.mu.Lock()
-					if cb := strat.CircuitBreakers[target.model]; cb != nil {
-						cb.mu.Lock()
-						cb.State = CircuitBreakerOpen
-						cb.LastStateChange = time.Now()
-						cb.mu.Unlock()
-					}
-					strat.mu.Unlock()
-					newModel, newProvider, routeErr := p.routeStrategyModel(strat, sessionID, requestedModel)
-					if routeErr == nil && newProvider != nil && newModel != target.model {
-						p.logf("%s/%s: switched to model %s (provider %s)", ship, target.provider.ID, newModel, newProvider.ID)
-						newBackend, newBackendErr := p.backendForProvider(newProvider)
+					fallback, ok := p.nextStrategyTargetAfterFailure(strat, target.model, requestedModel, sessionID)
+					if ok {
+						p.logf("%s/%s: switched to model %s (provider %s)", ship, target.provider.ID, fallback.model, fallback.provider.ID)
+						newBackend, newBackendErr := p.backendForProvider(fallback.provider)
 						newTarget := unaryExecutionTarget{
-							provider: newProvider, backend: newBackend, model: newModel,
-							contextLimit: p.strategyModelContextLimit(strat, newModel),
+							provider: fallback.provider, backend: newBackend, model: fallback.model,
+							contextLimit: fallback.contextLimit,
 						}
 						if newBackendErr != nil {
 							return unaryRetryDecision{target: &newTarget, terminalErr: newBackendErr, maxAttempts: maxAttempts}
 						}
-						newAttempts := newProvider.MaxRetries + 1
+						newAttempts := fallback.provider.MaxRetries + 1
 						if newAttempts < 2 {
 							newAttempts = 2
 						}
