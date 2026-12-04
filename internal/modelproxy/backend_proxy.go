@@ -12,25 +12,6 @@ import (
 	"time"
 )
 
-func (p *Proxy) backendForProvider(prov *Provider) (Backend, error) {
-	if prov == nil {
-		return nil, ProviderError{Kind: ProviderErrorInternal, Message: "provider is nil"}
-	}
-	if p.backends == nil {
-		return nil, ProviderError{Kind: ProviderErrorInternal, Message: "provider backend registry is unavailable"}
-	}
-	backend := p.backends.Get(prov.ID)
-	if backend != nil {
-		return backend, nil
-	}
-	if err := p.backends.InitError(prov.ID); err != nil {
-		return nil, ProviderError{
-			Kind: ProviderErrorInternal, Message: fmt.Sprintf("provider %s backend initialization failed: %v", prov.ID, err), Cause: err,
-		}
-	}
-	return nil, ProviderError{Kind: ProviderErrorInternal, Message: fmt.Sprintf("provider %s has no backend adapter", prov.ID)}
-}
-
 func isProviderSaturationError(providerErr ProviderError) bool {
 	if providerErr.Kind == ProviderErrorRateLimited {
 		return true
