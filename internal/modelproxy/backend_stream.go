@@ -430,20 +430,12 @@ func (p *Proxy) tryBackendStreamFailover(w http.ResponseWriter, currentProvider 
 	if strategy == nil || !(providerErr.Retryable || providerErr.Kind == ProviderErrorServerError || providerErr.Kind == ProviderErrorNotFound || providerErr.Kind == ProviderErrorBackendFault || upstreamFaultText(providerErr.Message) || retryableErrorText(providerErr.Message)) {
 		return false, nil
 	}
-	p.checkCircuitBreaker(strategy, *model)
-	strategy.mu.Lock()
-	if breaker := strategy.CircuitBreakers[*model]; breaker != nil {
-		breaker.mu.Lock()
-		breaker.State = CircuitBreakerOpen
-		breaker.LastStateChange = time.Now()
-		breaker.mu.Unlock()
-	}
-	strategy.mu.Unlock()
-
-	nextModel, nextProvider, routeErr := p.routeStrategyModel(strategy, sessionID, requestedModel)
-	if routeErr != nil || nextProvider == nil || nextModel == *model {
+	fallback, ok := p.nextStrategyTargetAfterFailure(strategy, *model, requestedModel, sessionID)
+	if !ok {
 		return false, nil
 	}
+	nextModel := fallback.model
+	nextProvider := fallback.provider
 	p.recordStrategyMetrics(strategy, *model, time.Since(startTime), 0, providerErr)
 	p.checkCircuitBreaker(strategy, *model)
 	p.tracker.record(ship, (*currentProvider).ID, requestedModel, nil, int(retries.Load()), true)
@@ -453,7 +445,7 @@ func (p *Proxy) tryBackendStreamFailover(w http.ResponseWriter, currentProvider 
 	*currentProvider = nextProvider
 	*model = nextModel
 	inv.Model = nextModel
-	*effectiveLimit = p.strategyModelContextLimit(strategy, nextModel)
+	*effectiveLimit = fallback.contextLimit
 	if *effectiveLimit > 0 {
 		w.Header().Set("X-Context-Limit", strconv.Itoa(*effectiveLimit))
 	} else {
