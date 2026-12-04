@@ -4,6 +4,25 @@
 import { createHash } from 'node:crypto'
 
 /**
+ * Bound an OpenCode client request so one stalled local API call cannot
+ * permanently hold the Comms poll loop. The caller must use idempotent
+ * correlation for operations whose server-side outcome may outlive the timeout.
+ * @template T
+ * @param {Promise<T> | T} operation
+ * @param {number} timeoutMs
+ * @param {string} label
+ * @returns {Promise<T>}
+ */
+export function withTimeout(operation, timeoutMs, label = 'OpenCode request') {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new TypeError('timeoutMs must be positive')
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs)
+  })
+  return Promise.race([Promise.resolve(operation), timeout]).finally(() => clearTimeout(timer))
+}
+
+/**
  * Prefer the session persisted with a lifecycle correlation during restart
  * recovery. The current OpenCode session is only a fallback for new events or
  * legacy records without a session reference.
