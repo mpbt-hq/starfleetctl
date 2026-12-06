@@ -116,11 +116,6 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 			keepaliveC = nil
 		}
 	}
-	writeKeepalive := func() error {
-		response.commit()
-		return writeBackendSSEComment(w, response.flusher, &response.headersWritten)
-	}
-
 	for {
 		select {
 		case <-r.Context().Done():
