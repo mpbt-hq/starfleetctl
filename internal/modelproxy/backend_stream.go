@@ -5,7 +5,6 @@ package modelproxy
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"sync/atomic"
@@ -79,60 +78,14 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 		}
 	}
 
-	headersWritten := false
-	sawContent := false
-	var usage *Usage
-	usageSent := false
-	var started StreamStarted
-	var preContent []StreamEvent
-	choiceStarted := make(map[int]bool)
-	flusher, _ := w.(http.Flusher)
+	response := newBackendStreamResponse(w, &stream)
 
-	commit := func() {
-		if aware, ok := stream.(CommitAwareEventStream); ok {
-			aware.Commit()
-		}
-	}
-	writeFrame := func(frame StreamFrameMetadata, payload []byte) error {
-		commit()
-		return writeBackendSSEFrame(w, flusher, &headersWritten, frame, payload)
-	}
-	writeJSON := func(frame StreamFrameMetadata, value any) error {
-		payload, marshalErr := json.Marshal(value)
-		if marshalErr != nil {
-			return marshalErr
-		}
-		return writeFrame(frame, payload)
-	}
-	flushPreContent := func() error {
-		for _, buffered := range preContent {
-			switch event := buffered.(type) {
-			case StreamStarted:
-				if err := writeBackendStreamStarted(writeJSON, event, model); err != nil {
-					return err
-				}
-				choiceStarted[0] = true
-			case StreamNotice:
-				if err := writeBackendStreamNotice(writeJSON, event); err != nil {
-					return err
-				}
-			case StreamUsageUpdate:
-				usage = backendUsage(event.Usage)
-				if err := writeBackendStreamUsage(writeJSON, started, model, event); err != nil {
-					return err
-				}
-				usageSent = true
-			}
-		}
-		preContent = nil
-		return nil
-	}
 	finish := func(failed bool, failure error) {
-		p.tracker.record(ship, prov.ID, requestedModel, usage, int(retries.Load()), failed)
+		p.tracker.record(ship, prov.ID, requestedModel, response.usage, int(retries.Load()), failed)
 		if strat := p.getStrategyForModel(requestedModel); strat != nil {
 			tokens := 0
-			if usage != nil {
-				tokens = int(usage.PromptTokens + usage.CompletionTokens)
+			if response.usage != nil {
+				tokens = int(response.usage.PromptTokens + response.usage.CompletionTokens)
 			}
 			p.recordStrategyMetrics(strat, model, time.Since(startTime), tokens, failure)
 			p.checkCircuitBreaker(strat, model)
@@ -164,8 +117,8 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 		}
 	}
 	writeKeepalive := func() error {
-		commit()
-		return writeBackendSSEComment(w, flusher, &headersWritten)
+		response.commit()
+		return writeBackendSSEComment(w, response.flusher, &response.headersWritten)
 	}
 
 	for {
@@ -176,8 +129,8 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 			closeBackendEventStream(stream)
 			return
 		case <-keepaliveC:
-			if !sawContent {
-				if err := writeKeepalive(); err != nil {
+			if !response.sawContent {
+				if err := response.writeKeepalive(); err != nil {
 					stopKeepalive()
 					finish(true, err)
 					closeBackendEventStream(stream)
@@ -199,12 +152,12 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 				if isProviderSaturationError(providerErr) {
 					p.recordSaturationDelay(prov, providerErr.RetryAfter)
 				}
-				if !sawContent && !headersWritten {
+				if !response.sawContent && !response.headersWritten {
 					if ok, failoverErr := p.tryBackendStreamFailover(w, &prov, &model, &inv, requestedModel, sessionID, ship, &effectiveLimit, &retries, &stream, startTime, providerErr, openStream); ok {
-						preContent = nil
-						usage = nil
-						started = StreamStarted{Model: model}
-						choiceStarted = make(map[int]bool)
+						response.preContent = nil
+						response.usage = nil
+						response.started = StreamStarted{Model: model}
+						response.choiceStarted = make(map[int]bool)
 						startRecv()
 						continue
 					} else if failoverErr != nil {
@@ -215,8 +168,8 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 					}
 				}
 				stopKeepalive()
-				if !sawContent {
-					if !holdBackendSaturation(w, r, stream, prov, &headersWritten, flusher, providerErr) {
+				if !response.sawContent {
+					if !holdBackendSaturation(w, r, stream, prov, &response.headersWritten, response.flusher, providerErr) {
 						failure := r.Context().Err()
 						if failure == nil {
 							failure = errors.New("SSE saturation hold interrupted")
@@ -225,18 +178,18 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 						closeBackendEventStream(stream)
 						return
 					}
-					if err := flushPreContent(); err != nil {
+					if err := response.flushPreContent(model); err != nil {
 						finish(true, err)
 						closeBackendEventStream(stream)
 						return
 					}
 				}
-				if err := writeBackendStreamFailure(writeJSON, providerErr, StreamFrameMetadata{}); err != nil {
+				if err := writeBackendStreamFailure(response.writeJSON, providerErr, StreamFrameMetadata{}); err != nil {
 					finish(true, err)
 					closeBackendEventStream(stream)
 					return
 				}
-				if err := writeFrame(StreamFrameMetadata{}, []byte("[DONE]")); err != nil {
+				if err := response.writeFrame(StreamFrameMetadata{}, []byte("[DONE]")); err != nil {
 					finish(true, err)
 					closeBackendEventStream(stream)
 					return
@@ -248,51 +201,51 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 
 			switch typed := event.(type) {
 			case StreamStarted:
-				started = typed
-				if !sawContent {
-					preContent = append(preContent, typed)
+				response.started = typed
+				if !response.sawContent {
+					response.preContent = append(response.preContent, typed)
 				}
 				startRecv()
 			case StreamNotice:
-				if sawContent {
-					if err := writeBackendStreamNotice(writeJSON, typed); err != nil {
+				if response.sawContent {
+					if err := writeBackendStreamNotice(response.writeJSON, typed); err != nil {
 						stopKeepalive()
 						finish(true, err)
 						closeBackendEventStream(stream)
 						return
 					}
 				} else {
-					preContent = append(preContent, typed)
+					response.preContent = append(response.preContent, typed)
 				}
 				startRecv()
 			case StreamUsageUpdate:
-				usage = backendUsage(typed.Usage)
-				if sawContent {
-					if err := writeBackendStreamUsage(writeJSON, started, model, typed); err != nil {
+				response.usage = backendUsage(typed.Usage)
+				if response.sawContent {
+					if err := writeBackendStreamUsage(response.writeJSON, response.started, model, typed); err != nil {
 						stopKeepalive()
 						finish(true, err)
 						closeBackendEventStream(stream)
 						return
 					}
-					usageSent = true
+					response.usageSent = true
 				} else {
-					preContent = append(preContent, typed)
+					response.preContent = append(response.preContent, typed)
 				}
 				startRecv()
 			case StreamContentDelta:
 				stopKeepalive()
 				p.clearSaturation(prov.ID)
-				if !sawContent {
-					sawContent = true
-					if err := flushPreContent(); err != nil {
+				if !response.sawContent {
+					response.sawContent = true
+					if err := response.flushPreContent(model); err != nil {
 						finish(true, err)
 						closeBackendEventStream(stream)
 						return
 					}
 				}
-				includeRole := !choiceStarted[typed.Index]
-				choiceStarted[typed.Index] = true
-				if err := writeBackendStreamContent(writeJSON, started, model, typed, includeRole); err != nil {
+				includeRole := !response.choiceStarted[typed.Index]
+				response.choiceStarted[typed.Index] = true
+				if err := writeBackendStreamContent(response.writeJSON, response.started, model, typed, includeRole); err != nil {
 					finish(true, err)
 					closeBackendEventStream(stream)
 					return
@@ -301,17 +254,17 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 			case StreamToolCallDelta:
 				stopKeepalive()
 				p.clearSaturation(prov.ID)
-				if !sawContent {
-					sawContent = true
-					if err := flushPreContent(); err != nil {
+				if !response.sawContent {
+					response.sawContent = true
+					if err := response.flushPreContent(model); err != nil {
 						finish(true, err)
 						closeBackendEventStream(stream)
 						return
 					}
 				}
-				includeRole := !choiceStarted[typed.ChoiceIndex]
-				choiceStarted[typed.ChoiceIndex] = true
-				if err := writeBackendStreamToolCall(writeJSON, started, model, typed, includeRole); err != nil {
+				includeRole := !response.choiceStarted[typed.ChoiceIndex]
+				response.choiceStarted[typed.ChoiceIndex] = true
+				if err := writeBackendStreamToolCall(response.writeJSON, response.started, model, typed, includeRole); err != nil {
 					finish(true, err)
 					closeBackendEventStream(stream)
 					return
@@ -321,12 +274,12 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 				if isProviderSaturationError(typed.Error) {
 					p.recordSaturationDelay(prov, typed.Error.RetryAfter)
 				}
-				if !sawContent && !headersWritten {
+				if !response.sawContent && !response.headersWritten {
 					if ok, failoverErr := p.tryBackendStreamFailover(w, &prov, &model, &inv, requestedModel, sessionID, ship, &effectiveLimit, &retries, &stream, startTime, typed.Error, openStream); ok {
-						preContent = nil
-						usage = nil
-						started = StreamStarted{Model: model}
-						choiceStarted = make(map[int]bool)
+						response.preContent = nil
+						response.usage = nil
+						response.started = StreamStarted{Model: model}
+						response.choiceStarted = make(map[int]bool)
 						startRecv()
 						continue
 					} else if failoverErr != nil {
@@ -337,8 +290,8 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 					}
 				}
 				stopKeepalive()
-				if !sawContent {
-					if !holdBackendSaturation(w, r, stream, prov, &headersWritten, flusher, typed.Error) {
+				if !response.sawContent {
+					if !holdBackendSaturation(w, r, stream, prov, &response.headersWritten, response.flusher, typed.Error) {
 						failure := r.Context().Err()
 						if failure == nil {
 							failure = errors.New("SSE saturation hold interrupted")
@@ -347,18 +300,18 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 						closeBackendEventStream(stream)
 						return
 					}
-					if err := flushPreContent(); err != nil {
+					if err := response.flushPreContent(model); err != nil {
 						finish(true, err)
 						closeBackendEventStream(stream)
 						return
 					}
 				}
-				if err := writeBackendStreamFailure(writeJSON, typed.Error, typed.Frame); err != nil {
+				if err := writeBackendStreamFailure(response.writeJSON, typed.Error, typed.Frame); err != nil {
 					finish(true, err)
 					closeBackendEventStream(stream)
 					return
 				}
-				if err := writeFrame(StreamFrameMetadata{}, []byte("[DONE]")); err != nil {
+				if err := response.writeFrame(StreamFrameMetadata{}, []byte("[DONE]")); err != nil {
 					finish(true, err)
 					closeBackendEventStream(stream)
 					return
@@ -369,25 +322,25 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 			case StreamCompleted:
 				stopKeepalive()
 				p.clearSaturation(prov.ID)
-				if usage == nil {
-					usage = backendUsage(typed.Usage)
+				if response.usage == nil {
+					response.usage = backendUsage(typed.Usage)
 				}
-				if err := flushPreContent(); err != nil {
+				if err := response.flushPreContent(model); err != nil {
 					finish(true, err)
 					closeBackendEventStream(stream)
 					return
 				}
-				if usageSent {
+				if response.usageSent {
 					typed.Usage = TokenUsage{}
 				}
 				completionFrame := typed.Frame
 				typed.Frame = StreamFrameMetadata{}
-				if err := writeBackendStreamCompleted(writeJSON, started, model, typed, choiceStarted); err != nil {
+				if err := writeBackendStreamCompleted(response.writeJSON, response.started, model, typed, response.choiceStarted); err != nil {
 					finish(true, err)
 					closeBackendEventStream(stream)
 					return
 				}
-				if err := writeFrame(completionFrame, []byte("[DONE]")); err != nil {
+				if err := response.writeFrame(completionFrame, []byte("[DONE]")); err != nil {
 					finish(true, err)
 					closeBackendEventStream(stream)
 					return
