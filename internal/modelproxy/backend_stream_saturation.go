@@ -42,7 +42,9 @@ func holdBackendSaturation(w http.ResponseWriter, r *http.Request, stream EventS
 			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
 				return false
 			}
-			flushBackendResponse(w, flusher)
+			if err := flushBackendResponse(w, flusher); err != nil {
+				return false
+			}
 		}
 	}
 }
