@@ -197,9 +197,7 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 			case StreamNotice:
 				if response.sawContent {
 					if err := writeBackendStreamNotice(response.writeJSON, typed); err != nil {
-						stopKeepalive()
-						finish(true, err)
-						closeBackendEventStream(stream)
+						failStream(err)
 						return
 					}
 				} else {
@@ -210,9 +208,7 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 				response.usage = backendUsage(typed.Usage)
 				if response.sawContent {
 					if err := writeBackendStreamUsage(response.writeJSON, response.started, model, typed); err != nil {
-						stopKeepalive()
-						finish(true, err)
-						closeBackendEventStream(stream)
+						failStream(err)
 						return
 					}
 					response.usageSent = true
@@ -222,29 +218,25 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 				startRecv()
 			case StreamContentDelta:
 				if err := beginContent(); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
+					failStream(err)
 					return
 				}
 				includeRole := !response.choiceStarted[typed.Index]
 				response.choiceStarted[typed.Index] = true
 				if err := writeBackendStreamContent(response.writeJSON, response.started, model, typed, includeRole); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
+					failStream(err)
 					return
 				}
 				startRecv()
 			case StreamToolCallDelta:
 				if err := beginContent(); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
+					failStream(err)
 					return
 				}
 				includeRole := !response.choiceStarted[typed.ChoiceIndex]
 				response.choiceStarted[typed.ChoiceIndex] = true
 				if err := writeBackendStreamToolCall(response.writeJSON, response.started, model, typed, includeRole); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
+					failStream(err)
 					return
 				}
 				startRecv()
@@ -267,8 +259,7 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 					response.usage = backendUsage(typed.Usage)
 				}
 				if err := response.flushPreContent(model); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
+					failStream(err)
 					return
 				}
 				if response.usageSent {
@@ -277,13 +268,11 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 				completionFrame := typed.Frame
 				typed.Frame = StreamFrameMetadata{}
 				if err := writeBackendStreamCompleted(response.writeJSON, response.started, model, typed, response.choiceStarted); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
+					failStream(err)
 					return
 				}
 				if err := response.writeFrame(completionFrame, []byte("[DONE]")); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
+					failStream(err)
 					return
 				}
 				finish(false, nil)
