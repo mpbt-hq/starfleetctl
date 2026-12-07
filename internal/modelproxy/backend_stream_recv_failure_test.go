@@ -210,9 +210,9 @@ func TestForwardChatStreamBackendClosesStreamOnContentWriteFailure(t *testing.T)
 }
 
 type failingFlushStreamResponseWriter struct {
-	header  http.Header
-	status  int
-	writes  int
+	header        http.Header
+	status        int
+	writes        int
 	flushes       int
 	legacyFlushes int
 	err           error
