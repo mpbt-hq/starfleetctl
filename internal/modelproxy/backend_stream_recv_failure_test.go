@@ -6,8 +6,8 @@ package modelproxy
 import (
 	"context"
 	"errors"
-	"testing"
 	"strings"
+	"testing"
 )
 
 type failingRecvEventStream struct {
