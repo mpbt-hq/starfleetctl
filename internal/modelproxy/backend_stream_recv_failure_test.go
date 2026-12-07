@@ -131,6 +131,7 @@ type failingStreamResponseWriter struct {
 	status int
 	writes int
 	err    error
+	failAt int
 }
 
 func (w *failingStreamResponseWriter) Header() http.Header {
@@ -141,9 +142,12 @@ func (w *failingStreamResponseWriter) WriteHeader(status int) {
 	w.status = status
 }
 
-func (w *failingStreamResponseWriter) Write([]byte) (int, error) {
+func (w *failingStreamResponseWriter) Write(data []byte) (int, error) {
 	w.writes++
-	return 0, w.err
+	if w.writes == w.failAt {
+		return 0, w.err
+	}
+	return len(data), nil
 }
 
 func TestForwardChatStreamBackendClosesStreamOnDownstreamWriteFailure(t *testing.T) {
@@ -159,7 +163,7 @@ func TestForwardChatStreamBackendClosesStreamOnDownstreamWriteFailure(t *testing
 	provider := &Provider{ID: "test"}
 	proxy := newStreamTestProxy(backend, provider)
 	body := "{\"model\":\"test/model\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
-	writer := &failingStreamResponseWriter{header: make(http.Header), err: writeErr}
+	writer := &failingStreamResponseWriter{header: make(http.Header), err: writeErr, failAt: 1}
 	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 
 	proxy.forwardChatStreamBackend(writer, request, provider, "upstream-model", []byte(body), "Enterprise", "test/model", 0, "session-1")
@@ -169,6 +173,37 @@ func TestForwardChatStreamBackendClosesStreamOnDownstreamWriteFailure(t *testing
 	}
 	if !stream.closed {
 		t.Fatal("backend event stream was not closed after downstream write failure")
+	}
+	stats := proxy.tracker.snapshot()
+	if len(stats) != 1 || stats[0].Failures != 1 || stats[0].Successes != 0 {
+		t.Fatalf("tracker stats = %+v, want one failed request", stats)
+	}
+}
+
+
+func TestForwardChatStreamBackendClosesStreamOnContentWriteFailure(t *testing.T) {
+	writeErr := errors.New("downstream content write failed")
+	stream := &failingRecvEventStream{
+		events: []StreamEvent{
+			StreamStarted{ID: "response-1", Model: "upstream-model"},
+			StreamContentDelta{Index: 0, Part: ResponsePart{Kind: PartText, Text: "hello"}},
+		},
+		err: errors.New("unexpected receive after write failure"),
+	}
+	backend := &failingRecvStreamBackend{stream: stream}
+	provider := &Provider{ID: "test"}
+	proxy := newStreamTestProxy(backend, provider)
+	body := "{\"model\":\"test/model\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+	writer := &failingStreamResponseWriter{header: make(http.Header), err: writeErr, failAt: 2}
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+
+	proxy.forwardChatStreamBackend(writer, request, provider, "upstream-model", []byte(body), "Enterprise", "test/model", 0, "session-1")
+
+	if writer.status != http.StatusOK || writer.writes != 2 {
+		t.Fatalf("downstream writes = %d, status = %d, want two writes with content write failing after status 200", writer.writes, writer.status)
+	}
+	if !stream.closed {
+		t.Fatal("backend event stream was not closed after downstream content write failure")
 	}
 	stats := proxy.tracker.snapshot()
 	if len(stats) != 1 || stats[0].Failures != 1 || stats[0].Successes != 0 {
