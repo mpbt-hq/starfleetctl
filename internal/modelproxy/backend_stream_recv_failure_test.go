@@ -284,7 +284,6 @@ func TestWriteBackendSSECommentReturnsFlushError(t *testing.T) {
 	}
 }
 
-
 func TestForwardChatStreamBackendClosesStreamOnTerminalWriteFailure(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -306,7 +305,7 @@ func TestForwardChatStreamBackendClosesStreamOnTerminalWriteFailure(t *testing.T
 			backend := &failingRecvStreamBackend{stream: stream}
 			provider := &Provider{ID: "test"}
 			proxy := newStreamTestProxy(backend, provider)
-			body := "{\\"model\\":\\"test/model\\",\\"stream\\":true,\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"hi\\"}]}"
+			body := `{"model":"test/model","stream":true,"messages":[{"role":"user","content":"hi"}]}`
 			writer := &failingStreamResponseWriter{header: make(http.Header), err: writeErr, failAt: tc.failAt}
 			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 
