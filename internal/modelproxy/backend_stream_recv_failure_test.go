@@ -213,8 +213,9 @@ type failingFlushStreamResponseWriter struct {
 	header  http.Header
 	status  int
 	writes  int
-	flushes int
-	err     error
+	flushes       int
+	legacyFlushes int
+	err           error
 }
 
 func (w *failingFlushStreamResponseWriter) Header() http.Header {
@@ -228,6 +229,10 @@ func (w *failingFlushStreamResponseWriter) WriteHeader(status int) {
 func (w *failingFlushStreamResponseWriter) Write(data []byte) (int, error) {
 	w.writes++
 	return len(data), nil
+}
+
+func (w *failingFlushStreamResponseWriter) Flush() {
+	w.legacyFlushes++
 }
 
 func (w *failingFlushStreamResponseWriter) FlushError() error {
@@ -253,7 +258,7 @@ func TestForwardChatStreamBackendClosesStreamOnDownstreamFlushFailure(t *testing
 
 	proxy.forwardChatStreamBackend(writer, request, provider, "upstream-model", []byte(body), "Enterprise", "test/model", 0, "session-1")
 
-	if writer.status != http.StatusOK || writer.writes != 1 || writer.flushes != 1 {
+	if writer.status != http.StatusOK || writer.writes != 1 || writer.flushes != 1 || writer.legacyFlushes != 0 {
 		t.Fatalf("downstream writes=%d flushes=%d status=%d, want one write and one failed flush after status 200", writer.writes, writer.flushes, writer.status)
 	}
 	if !stream.closed {
