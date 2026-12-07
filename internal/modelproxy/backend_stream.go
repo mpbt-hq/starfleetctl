@@ -138,6 +138,15 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 			keepaliveC = nil
 		}
 	}
+	beginContent := func() error {
+		stopKeepalive()
+		p.clearSaturation(prov.ID)
+		if response.sawContent {
+			return nil
+		}
+		response.sawContent = true
+		return response.flushPreContent(model)
+	}
 	for {
 		select {
 		case <-r.Context().Done():
@@ -213,15 +222,10 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 				}
 				startRecv()
 			case StreamContentDelta:
-				stopKeepalive()
-				p.clearSaturation(prov.ID)
-				if !response.sawContent {
-					response.sawContent = true
-					if err := response.flushPreContent(model); err != nil {
-						finish(true, err)
-						closeBackendEventStream(stream)
-						return
-					}
+				if err := beginContent(); err != nil {
+					finish(true, err)
+					closeBackendEventStream(stream)
+					return
 				}
 				includeRole := !response.choiceStarted[typed.Index]
 				response.choiceStarted[typed.Index] = true
@@ -232,15 +236,10 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 				}
 				startRecv()
 			case StreamToolCallDelta:
-				stopKeepalive()
-				p.clearSaturation(prov.ID)
-				if !response.sawContent {
-					response.sawContent = true
-					if err := response.flushPreContent(model); err != nil {
-						finish(true, err)
-						closeBackendEventStream(stream)
-						return
-					}
+				if err := beginContent(); err != nil {
+					finish(true, err)
+					closeBackendEventStream(stream)
+					return
 				}
 				includeRole := !response.choiceStarted[typed.ChoiceIndex]
 				response.choiceStarted[typed.ChoiceIndex] = true
