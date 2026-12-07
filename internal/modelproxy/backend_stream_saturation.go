@@ -15,7 +15,7 @@ func holdBackendSaturation(w http.ResponseWriter, r *http.Request, stream EventS
 	}
 	hold := time.Duration(prov.HoldTimeoutMS) * time.Millisecond
 	if hold <= 0 {
-		return true
+		return nil
 	}
 	timer := time.NewTimer(hold)
 	defer timer.Stop()
@@ -26,7 +26,7 @@ func holdBackendSaturation(w http.ResponseWriter, r *http.Request, stream EventS
 		case <-r.Context().Done():
 			return r.Context().Err()
 		case <-timer.C:
-			return true
+			return nil
 		case <-ticker.C:
 			if aware, ok := stream.(CommitAwareEventStream); ok {
 				aware.Commit()
