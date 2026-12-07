@@ -283,3 +283,45 @@ func TestWriteBackendSSECommentReturnsFlushError(t *testing.T) {
 		t.Fatalf("flushes=%d legacy flushes=%d, want FlushError only", writer.flushes, writer.legacyFlushes)
 	}
 }
+
+
+func TestForwardChatStreamBackendClosesStreamOnTerminalWriteFailure(t *testing.T) {
+	cases := []struct {
+		name   string
+		failAt int
+	}{
+		{name: "completion frame", failAt: 3},
+		{name: "done frame", failAt: 4},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			writeErr := errors.New("downstream terminal write failed")
+			stream := &failingRecvEventStream{
+				events: []StreamEvent{
+					StreamStarted{ID: "response-1", Model: "upstream-model"},
+					StreamContentDelta{Index: 0, Part: ResponsePart{Kind: PartText, Text: "hello"}},
+					StreamCompleted{FinishReason: "stop"},
+				},
+			}
+			backend := &failingRecvStreamBackend{stream: stream}
+			provider := &Provider{ID: "test"}
+			proxy := newStreamTestProxy(backend, provider)
+			body := "{\\"model\\":\\"test/model\\",\\"stream\\":true,\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"hi\\"}]}"
+			writer := &failingStreamResponseWriter{header: make(http.Header), err: writeErr, failAt: tc.failAt}
+			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+
+			proxy.forwardChatStreamBackend(writer, request, provider, "upstream-model", []byte(body), "Enterprise", "test/model", 0, "session-1")
+
+			if writer.status != http.StatusOK || writer.writes != tc.failAt {
+				t.Fatalf("downstream writes = %d, status = %d, want failure on write %d after status 200", writer.writes, writer.status, tc.failAt)
+			}
+			if !stream.closed {
+				t.Fatal("backend event stream was not closed after terminal write failure")
+			}
+			stats := proxy.tracker.snapshot()
+			if len(stats) != 1 || stats[0].Failures != 1 || stats[0].Successes != 0 {
+				t.Fatalf("tracker stats = %+v, want one failed request", stats)
+			}
+		})
+	}
+}
