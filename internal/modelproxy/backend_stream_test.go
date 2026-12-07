@@ -562,3 +562,32 @@ func TestFinishBackendStreamFailurePreservesSaturationFlushError(t *testing.T) {
 		t.Fatal("backend event stream was not closed after downstream flush failure")
 	}
 }
+
+func TestFinishBackendStreamFailurePreservesSaturationWriteError(t *testing.T) {
+	writeErr := errors.New("saturation keepalive write failed")
+	writer := &failingStreamResponseWriter{header: make(http.Header), err: writeErr, failAt: 1}
+	provider := &Provider{ID: "test", HoldTimeoutMS: 30000}
+	var stream EventStream = &scriptedEventStream{}
+	response := newBackendStreamResponse(writer, &stream)
+	request := httptest.NewRequest(http.MethodPost, "/", nil)
+	var finished bool
+	var finishErr error
+
+	finishBackendStreamFailure(writer, request, stream, provider, "model", response,
+		ProviderError{Kind: ProviderErrorRateLimited, Message: "rate limited"},
+		StreamFrameMetadata{}, errors.New("upstream stream failure"),
+		func(failed bool, err error) {
+			finished = failed
+			finishErr = err
+		})
+
+	if !finished || !errors.Is(finishErr, writeErr) {
+		t.Fatalf("finish(failed=%v, err=%v), want downstream write error %v", finished, finishErr, writeErr)
+	}
+	if !response.headersWritten || writer.status != http.StatusOK || writer.writes != 1 {
+		t.Fatalf("headers=%v status=%d writes=%d", response.headersWritten, writer.status, writer.writes)
+	}
+	if !stream.(*scriptedEventStream).closed {
+		t.Fatal("backend event stream was not closed after downstream write failure")
+	}
+}
