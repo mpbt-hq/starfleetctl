@@ -591,3 +591,34 @@ func TestFinishBackendStreamFailurePreservesSaturationWriteError(t *testing.T) {
 		t.Fatal("backend event stream was not closed after downstream write failure")
 	}
 }
+
+func TestFinishBackendStreamFailurePreservesSaturationCancellation(t *testing.T) {
+	provider := &Provider{ID: "test", HoldTimeoutMS: 30000}
+	var stream EventStream = &scriptedEventStream{}
+	writer := httptest.NewRecorder()
+	response := newBackendStreamResponse(writer, &stream)
+	request := httptest.NewRequest(http.MethodPost, "/", nil)
+	ctx, cancel := context.WithCancel(request.Context())
+	cancel()
+	request = request.WithContext(ctx)
+	var finished bool
+	var finishErr error
+
+	finishBackendStreamFailure(writer, request, stream, provider, "model", response,
+		ProviderError{Kind: ProviderErrorRateLimited, Message: "rate limited"},
+		StreamFrameMetadata{}, errors.New("upstream stream failure"),
+		func(failed bool, err error) {
+			finished = failed
+			finishErr = err
+		})
+
+	if !finished || !errors.Is(finishErr, context.Canceled) {
+		t.Fatalf("finish(failed=%v, err=%v), want context cancellation", finished, finishErr)
+	}
+	if response.headersWritten || writer.Body.Len() != 0 {
+		t.Fatalf("response committed=%v body=%q, want no downstream response after cancellation", response.headersWritten, writer.Body.String())
+	}
+	if !stream.(*scriptedEventStream).closed {
+		t.Fatal("backend event stream was not closed after request cancellation")
+	}
+}
