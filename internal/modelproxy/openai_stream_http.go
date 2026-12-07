@@ -72,8 +72,7 @@ func writeBackendSSEFrame(w http.ResponseWriter, flusher http.Flusher, headersWr
 	if _, err := io.WriteString(w, "data: "+string(payload)+"\n\n"); err != nil {
 		return err
 	}
-	flushBackendResponse(w, flusher)
-	return nil
+	return flushBackendResponse(w, flusher)
 }
 
 func backendStreamRoot(start StreamStarted, model string) map[string]any {
