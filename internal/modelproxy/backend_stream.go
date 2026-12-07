@@ -138,6 +138,11 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 			keepaliveC = nil
 		}
 	}
+	failStream := func(err error) {
+		stopKeepalive()
+		finish(true, err)
+		closeBackendEventStream(stream)
+	}
 	beginContent := func() error {
 		stopKeepalive()
 		p.clearSaturation(prov.ID)
@@ -150,16 +155,12 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 	for {
 		select {
 		case <-r.Context().Done():
-			stopKeepalive()
-			finish(true, r.Context().Err())
-			closeBackendEventStream(stream)
+			failStream(r.Context().Err())
 			return
 		case <-keepaliveC:
 			if !response.sawContent {
 				if err := response.writeKeepalive(); err != nil {
-					stopKeepalive()
-					finish(true, err)
-					closeBackendEventStream(stream)
+					failStream(err)
 					return
 				}
 			} else {
@@ -169,9 +170,7 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 			event, recvErr := result.event, result.err
 			if recvErr != nil {
 				if r.Context().Err() != nil {
-					stopKeepalive()
-					finish(true, r.Context().Err())
-					closeBackendEventStream(stream)
+					failStream(r.Context().Err())
 					return
 				}
 				providerErr := streamProviderError(recvErr)
