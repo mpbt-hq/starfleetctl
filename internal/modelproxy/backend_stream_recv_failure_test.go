@@ -8,19 +8,22 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/metux/starfleetctl/internal/config"
 )
 
 type failingRecvEventStream struct {
-	event  StreamEvent
+	events []StreamEvent
 	err    error
 	closed bool
-	sent   bool
+	index  int
 }
 
 func (s *failingRecvEventStream) Recv() (StreamEvent, error) {
-	if !s.sent {
-		s.sent = true
-		return s.event, nil
+	if s.index < len(s.events) {
+		event := s.events[s.index]
+		s.index++
+		return event, nil
 	}
 	return nil, s.err
 }
@@ -32,6 +35,7 @@ func (s *failingRecvEventStream) Close() error {
 
 type failingRecvStreamBackend struct {
 	stream *failingRecvEventStream
+	calls  int
 }
 
 func (b *failingRecvStreamBackend) Models(context.Context) (ModelCatalog, error) {
@@ -43,23 +47,24 @@ func (b *failingRecvStreamBackend) Invoke(context.Context, Invocation) (BackendR
 }
 
 func (b *failingRecvStreamBackend) Stream(context.Context, Invocation) (EventStream, error) {
+	b.calls++
 	return b.stream, nil
 }
 
 func TestForwardChatStreamBackendHandlesRecvFailure(t *testing.T) {
 	stream := &failingRecvEventStream{
-		event: StreamStarted{ID: "response-1", Model: "upstream-model"},
-		err:   errors.New("receive failed"),
+		events: []StreamEvent{StreamStarted{ID: "response-1", Model: "upstream-model"}},
+		err:    errors.New("receive failed"),
 	}
 	backend := &failingRecvStreamBackend{stream: stream}
 	provider := &Provider{ID: "test"}
 	proxy := newStreamTestProxy(backend, provider)
-	body := "{\"model\":\"test/model\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+	body := "{\\"model\\":\\"test/model\\",\\"stream\\":true,\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"hi\\"}]}"
 	recorder := runStreamTestRequest(proxy, provider, body)
 
 	response := recorder.Body.String()
-	if recorder.Code != 200 || !strings.Contains(response, "\"id\":\"response-1\"") ||
-		!strings.Contains(response, "\"error\"") || !strings.Contains(response, "data: [DONE]") {
+	if recorder.Code != 200 || !strings.Contains(response, "\\"id\\":\\"response-1\\"") ||
+		!strings.Contains(response, "\\"error\\"") || !strings.Contains(response, "data: [DONE]") {
 		t.Fatalf("unexpected terminal response (status %d): %s", recorder.Code, response)
 	}
 	if !stream.closed {
@@ -68,5 +73,52 @@ func TestForwardChatStreamBackendHandlesRecvFailure(t *testing.T) {
 	stats := proxy.tracker.snapshot()
 	if len(stats) != 1 || stats[0].Failures != 1 || stats[0].Successes != 0 {
 		t.Fatalf("tracker stats = %+v, want one failed request", stats)
+	}
+}
+
+func TestForwardChatStreamBackendDoesNotFailOverAfterRecvFailureFollowingContent(t *testing.T) {
+	stream := &failingRecvEventStream{
+		events: []StreamEvent{
+			StreamStarted{ID: "response-1", Model: "upstream-model"},
+			StreamContentDelta{Index: 0, Part: ResponsePart{Kind: PartText, Text: "partial"}},
+		},
+		err: errors.New("receive failed"),
+	}
+	backend := &failingRecvStreamBackend{stream: stream}
+	fallbackBackend := &failingRecvStreamBackend{}
+	cfg := &Config{
+		Providers: []Provider{
+			{ID: "test"},
+			{ID: "fallback"},
+		},
+		Strategies: []config.ModelProxyStrategy{{
+			ID: "heavy",
+			Strategy: "fallback",
+			Models: []config.ModelProxyStrategyModel{
+				{ID: "upstream-model", Provider: "test", Priority: 1},
+				{ID: "fallback-model", Provider: "fallback", Priority: 2},
+			},
+		}},
+	}
+	proxy := New(cfg)
+	proxy.backends = testBackendRegistry(map[string]Backend{
+		"test": backend, "fallback": fallbackBackend,
+	})
+	provider := &proxy.cfg.Providers[0]
+	body := "{\\"model\\":\\"heavy\\",\\"stream\\":true,\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"hi\\"}]}"
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	proxy.forwardChatStreamBackend(recorder, request, provider, "upstream-model", []byte(body), "Enterprise", "heavy", 0, "session-1")
+
+	response := recorder.Body.String()
+	if recorder.Code != http.StatusOK || !strings.Contains(response, "\\"content\\":\\"partial\\"") ||
+		!strings.Contains(response, "\\"error\\"") || !strings.Contains(response, "data: [DONE]") {
+		t.Fatalf("unexpected terminal response (status %d): %s", recorder.Code, response)
+	}
+	if backend.calls != 1 || fallbackBackend.calls != 0 {
+		t.Fatalf("stream calls = upstream:%d fallback:%d, want upstream:1 fallback:0", backend.calls, fallbackBackend.calls)
+	}
+	if !stream.closed {
+		t.Fatal("event stream was not closed after Recv failure")
 	}
 }
