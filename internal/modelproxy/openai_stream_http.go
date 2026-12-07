@@ -18,6 +18,9 @@ func flushBackendResponse(w http.ResponseWriter, flusher http.Flusher) error {
 	}
 	err := http.NewResponseController(w).Flush()
 	if errors.Is(err, http.ErrNotSupported) {
+		if flusher != nil {
+			flusher.Flush()
+		}
 		return nil
 	}
 	return err
