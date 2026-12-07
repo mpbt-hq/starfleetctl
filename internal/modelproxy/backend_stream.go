@@ -105,6 +105,28 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 	}
 	startRecv()
 
+	tryFailover := func(providerErr ProviderError) (bool, ProviderError) {
+		if response.sawContent || response.headersWritten {
+			return false, providerErr
+		}
+		ok, failoverErr := p.tryBackendStreamFailover(w, &prov, &model, &inv, requestedModel, sessionID, ship, &effectiveLimit, &retries, &stream, startTime, providerErr, openStream)
+		if ok {
+			response.preContent = nil
+			response.usage = nil
+			response.started = StreamStarted{Model: model}
+			response.choiceStarted = make(map[int]bool)
+			startRecv()
+			return true, providerErr
+		}
+		if failoverErr != nil {
+			providerErr = streamProviderError(failoverErr)
+			if isProviderSaturationError(providerErr) {
+				p.recordSaturationDelay(prov, providerErr.RetryAfter)
+			}
+		}
+		return false, providerErr
+	}
+
 	keepaliveTicker := time.NewTicker(3 * time.Second)
 	defer keepaliveTicker.Stop()
 	keepaliveC := keepaliveTicker.C
@@ -147,20 +169,10 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 				if isProviderSaturationError(providerErr) {
 					p.recordSaturationDelay(prov, providerErr.RetryAfter)
 				}
-				if !response.sawContent && !response.headersWritten {
-					if ok, failoverErr := p.tryBackendStreamFailover(w, &prov, &model, &inv, requestedModel, sessionID, ship, &effectiveLimit, &retries, &stream, startTime, providerErr, openStream); ok {
-						response.preContent = nil
-						response.usage = nil
-						response.started = StreamStarted{Model: model}
-						response.choiceStarted = make(map[int]bool)
-						startRecv()
-						continue
-					} else if failoverErr != nil {
-						providerErr = streamProviderError(failoverErr)
-						if isProviderSaturationError(providerErr) {
-							p.recordSaturationDelay(prov, providerErr.RetryAfter)
-						}
-					}
+				if ok, updatedErr := tryFailover(providerErr); ok {
+					continue
+				} else {
+					providerErr = updatedErr
 				}
 				stopKeepalive()
 				finishBackendStreamFailure(response.writer, r, stream, prov, model, response, providerErr, StreamFrameMetadata{}, recvErr, finish)
@@ -242,20 +254,10 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 				if isProviderSaturationError(typed.Error) {
 					p.recordSaturationDelay(prov, typed.Error.RetryAfter)
 				}
-				if !response.sawContent && !response.headersWritten {
-					if ok, failoverErr := p.tryBackendStreamFailover(w, &prov, &model, &inv, requestedModel, sessionID, ship, &effectiveLimit, &retries, &stream, startTime, typed.Error, openStream); ok {
-						response.preContent = nil
-						response.usage = nil
-						response.started = StreamStarted{Model: model}
-						response.choiceStarted = make(map[int]bool)
-						startRecv()
-						continue
-					} else if failoverErr != nil {
-						typed.Error = streamProviderError(failoverErr)
-						if isProviderSaturationError(typed.Error) {
-							p.recordSaturationDelay(prov, typed.Error.RetryAfter)
-						}
-					}
+				if ok, updatedErr := tryFailover(typed.Error); ok {
+					continue
+				} else {
+					typed.Error = updatedErr
 				}
 				stopKeepalive()
 				finishBackendStreamFailure(response.writer, r, stream, prov, model, response, typed.Error, typed.Frame, typed.Error, finish)
