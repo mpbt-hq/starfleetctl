@@ -61,12 +61,12 @@ func TestForwardChatStreamBackendHandlesRecvFailure(t *testing.T) {
 	backend := &failingRecvStreamBackend{stream: stream}
 	provider := &Provider{ID: "test"}
 	proxy := newStreamTestProxy(backend, provider)
-	body := "{\\"model\\":\\"test/model\\",\\"stream\\":true,\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"hi\\"}]}"
+	body := "{\"model\":\"test/model\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
 	recorder := runStreamTestRequest(proxy, provider, body)
 
 	response := recorder.Body.String()
-	if recorder.Code != 200 || !strings.Contains(response, "\\"id\\":\\"response-1\\"") ||
-		!strings.Contains(response, "\\"error\\"") || !strings.Contains(response, "data: [DONE]") {
+	if recorder.Code != 200 || !strings.Contains(response, "\"id\":\"response-1\"") ||
+		!strings.Contains(response, "\"error\"") || !strings.Contains(response, "data: [DONE]") {
 		t.Fatalf("unexpected terminal response (status %d): %s", recorder.Code, response)
 	}
 	if !stream.closed {
@@ -107,14 +107,14 @@ func TestForwardChatStreamBackendDoesNotFailOverAfterRecvFailureFollowingContent
 		"test": backend, "fallback": fallbackBackend,
 	})
 	provider := &proxy.cfg.Providers[0]
-	body := "{\\"model\\":\\"heavy\\",\\"stream\\":true,\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"hi\\"}]}"
+	body := "{\"model\":\"heavy\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 	proxy.forwardChatStreamBackend(recorder, request, provider, "upstream-model", []byte(body), "Enterprise", "heavy", 0, "session-1")
 
 	response := recorder.Body.String()
-	if recorder.Code != http.StatusOK || !strings.Contains(response, "\\"content\\":\\"partial\\"") ||
-		!strings.Contains(response, "\\"error\\"") || !strings.Contains(response, "data: [DONE]") {
+	if recorder.Code != http.StatusOK || !strings.Contains(response, "\"content\":\"partial\"") ||
+		!strings.Contains(response, "\"error\"") || !strings.Contains(response, "data: [DONE]") {
 		t.Fatalf("unexpected terminal response (status %d): %s", recorder.Code, response)
 	}
 	if backend.calls != 1 || fallbackBackend.calls != 0 {
