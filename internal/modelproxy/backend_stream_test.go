@@ -535,7 +535,7 @@ func TestForwardChatStreamBackendAllowsOnePreContentInterruptionRetryWithZeroBud
 func TestHoldBackendSaturationStopsOnDownstreamFlushFailure(t *testing.T) {
 	flushErr := errors.New("saturation keepalive flush failed")
 	writer := &failingFlushStreamResponseWriter{header: make(http.Header), err: flushErr}
-	provider := &Provider{ID: "test", HoldTimeoutMS: 6000}
+	provider := &Provider{ID: "test", HoldTimeoutMS: 30000}
 	stream := &scriptedEventStream{}
 	headersWritten := false
 	request := httptest.NewRequest(http.MethodPost, "/", nil)
