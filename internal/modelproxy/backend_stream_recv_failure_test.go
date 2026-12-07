@@ -125,7 +125,6 @@ func TestForwardChatStreamBackendDoesNotFailOverAfterRecvFailureFollowingContent
 	}
 }
 
-
 type failingStreamResponseWriter struct {
 	header http.Header
 	status int
@@ -179,7 +178,6 @@ func TestForwardChatStreamBackendClosesStreamOnDownstreamWriteFailure(t *testing
 		t.Fatalf("tracker stats = %+v, want one failed request", stats)
 	}
 }
-
 
 func TestForwardChatStreamBackendClosesStreamOnContentWriteFailure(t *testing.T) {
 	writeErr := errors.New("downstream content write failed")
