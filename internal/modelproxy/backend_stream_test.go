@@ -260,9 +260,9 @@ func TestHoldBackendSaturationHonorsDisabledTimeout(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	headersWritten := false
 	start := time.Now()
-	if !holdBackendSaturation(recorder, httptest.NewRequest(http.MethodPost, "/", nil), stream, provider, &headersWritten, nil,
-		ProviderError{Kind: ProviderErrorRateLimited, Message: "rate limit"}) {
-		t.Fatal("disabled saturation hold should finish normally")
+	if err := holdBackendSaturation(recorder, httptest.NewRequest(http.MethodPost, "/", nil), stream, provider, &headersWritten, nil,
+		ProviderError{Kind: ProviderErrorRateLimited, Message: "rate limit"}); err != nil {
+		t.Fatalf("disabled saturation hold returned error: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
 		t.Fatalf("disabled saturation hold waited %s", elapsed)
@@ -272,9 +272,9 @@ func TestHoldBackendSaturationHonorsDisabledTimeout(t *testing.T) {
 	}
 	provider.HoldTimeoutMS = 15000
 	start = time.Now()
-	if !holdBackendSaturation(recorder, httptest.NewRequest(http.MethodPost, "/", nil), stream, provider, &headersWritten, nil,
-		ProviderError{Kind: ProviderErrorUnavailable, Message: "connection reset by peer", Retryable: true}) {
-		t.Fatal("non-saturation transport failure should not enter the hold")
+	if err := holdBackendSaturation(recorder, httptest.NewRequest(http.MethodPost, "/", nil), stream, provider, &headersWritten, nil,
+		ProviderError{Kind: ProviderErrorUnavailable, Message: "connection reset by peer", Retryable: true}); err != nil {
+		t.Fatalf("non-saturation transport failure returned error: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
 		t.Fatalf("non-saturation error entered saturation hold for %s", elapsed)
@@ -532,21 +532,33 @@ func TestForwardChatStreamBackendAllowsOnePreContentInterruptionRetryWithZeroBud
 	}
 }
 
-func TestHoldBackendSaturationStopsOnDownstreamFlushFailure(t *testing.T) {
+func TestFinishBackendStreamFailurePreservesSaturationFlushError(t *testing.T) {
 	flushErr := errors.New("saturation keepalive flush failed")
 	writer := &failingFlushStreamResponseWriter{header: make(http.Header), err: flushErr}
 	provider := &Provider{ID: "test", HoldTimeoutMS: 30000}
-	stream := &scriptedEventStream{}
-	headersWritten := false
+	var stream EventStream = &scriptedEventStream{}
+	response := newBackendStreamResponse(writer, &stream)
 	request := httptest.NewRequest(http.MethodPost, "/", nil)
+	var finished bool
+	var finishErr error
 
-	if holdBackendSaturation(writer, request, stream, provider, &headersWritten, writer,
-		ProviderError{Kind: ProviderErrorRateLimited, Message: "rate limited"}) {
-		t.Fatal("saturation hold continued after downstream flush failure")
+	finishBackendStreamFailure(writer, request, stream, provider, "model", response,
+		ProviderError{Kind: ProviderErrorRateLimited, Message: "rate limited"},
+		StreamFrameMetadata{}, errors.New("upstream stream failure"),
+		func(failed bool, err error) {
+			finished = failed
+			finishErr = err
+		})
+
+	if !finished || !errors.Is(finishErr, flushErr) {
+		t.Fatalf("finish(failed=%v, err=%v), want downstream flush error %v", finished, finishErr, flushErr)
 	}
-	if !headersWritten || writer.status != http.StatusOK || writer.writes != 1 ||
+	if !response.headersWritten || writer.status != http.StatusOK || writer.writes != 1 ||
 		writer.flushes != 1 || writer.legacyFlushes != 0 {
 		t.Fatalf("headers=%v status=%d writes=%d flushes=%d legacy_flushes=%d",
-			headersWritten, writer.status, writer.writes, writer.flushes, writer.legacyFlushes)
+			response.headersWritten, writer.status, writer.writes, writer.flushes, writer.legacyFlushes)
+	}
+	if !stream.(*scriptedEventStream).closed {
+		t.Fatal("backend event stream was not closed after downstream flush failure")
 	}
 }
