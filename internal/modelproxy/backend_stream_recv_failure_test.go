@@ -269,3 +269,17 @@ func TestForwardChatStreamBackendClosesStreamOnDownstreamFlushFailure(t *testing
 		t.Fatalf("tracker stats = %+v, want one failed request", stats)
 	}
 }
+
+func TestWriteBackendSSECommentReturnsFlushError(t *testing.T) {
+	flushErr := errors.New("keepalive flush failed")
+	writer := &failingFlushStreamResponseWriter{header: make(http.Header), err: flushErr}
+	headersWritten := false
+
+	err := writeBackendSSEComment(writer, writer, &headersWritten)
+	if !errors.Is(err, flushErr) {
+		t.Fatalf("writeBackendSSEComment() error = %v, want %v", err, flushErr)
+	}
+	if writer.flushes != 1 || writer.legacyFlushes != 0 {
+		t.Fatalf("flushes=%d legacy flushes=%d, want FlushError only", writer.flushes, writer.legacyFlushes)
+	}
+}
