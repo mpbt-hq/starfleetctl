@@ -9,9 +9,9 @@ import (
 	"time"
 )
 
-func holdBackendSaturation(w http.ResponseWriter, r *http.Request, stream EventStream, prov *Provider, headersWritten *bool, flusher http.Flusher, providerErr ProviderError) bool {
+func holdBackendSaturation(w http.ResponseWriter, r *http.Request, stream EventStream, prov *Provider, headersWritten *bool, flusher http.Flusher, providerErr ProviderError) error {
 	if !isProviderSaturationError(providerErr) {
-		return true
+		return nil
 	}
 	hold := time.Duration(prov.HoldTimeoutMS) * time.Millisecond
 	if hold <= 0 {
@@ -24,7 +24,7 @@ func holdBackendSaturation(w http.ResponseWriter, r *http.Request, stream EventS
 	for {
 		select {
 		case <-r.Context().Done():
-			return false
+			return r.Context().Err()
 		case <-timer.C:
 			return true
 		case <-ticker.C:
@@ -40,10 +40,10 @@ func holdBackendSaturation(w http.ResponseWriter, r *http.Request, stream EventS
 				*headersWritten = true
 			}
 			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
-				return false
+				return err
 			}
 			if err := flushBackendResponse(w, flusher); err != nil {
-				return false
+				return err
 			}
 		}
 	}
