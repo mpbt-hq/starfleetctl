@@ -12,10 +12,6 @@ import (
 )
 
 func flushBackendResponse(w http.ResponseWriter, flusher http.Flusher) error {
-	if flusher != nil {
-		flusher.Flush()
-		return nil
-	}
 	err := http.NewResponseController(w).Flush()
 	if errors.Is(err, http.ErrNotSupported) {
 		if flusher != nil {
