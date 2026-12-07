@@ -208,3 +208,59 @@ func TestForwardChatStreamBackendClosesStreamOnContentWriteFailure(t *testing.T)
 		t.Fatalf("tracker stats = %+v, want one failed request", stats)
 	}
 }
+
+type failingFlushStreamResponseWriter struct {
+	header  http.Header
+	status  int
+	writes  int
+	flushes int
+	err     error
+}
+
+func (w *failingFlushStreamResponseWriter) Header() http.Header {
+	return w.header
+}
+
+func (w *failingFlushStreamResponseWriter) WriteHeader(status int) {
+	w.status = status
+}
+
+func (w *failingFlushStreamResponseWriter) Write(data []byte) (int, error) {
+	w.writes++
+	return len(data), nil
+}
+
+func (w *failingFlushStreamResponseWriter) FlushError() error {
+	w.flushes++
+	return w.err
+}
+
+func TestForwardChatStreamBackendClosesStreamOnDownstreamFlushFailure(t *testing.T) {
+	flushErr := errors.New("downstream flush failed")
+	stream := &failingRecvEventStream{
+		events: []StreamEvent{
+			StreamStarted{ID: "response-1", Model: "upstream-model"},
+			StreamContentDelta{Index: 0, Part: ResponsePart{Kind: PartText, Text: "hello"}},
+		},
+		err: errors.New("unexpected receive after flush failure"),
+	}
+	backend := &failingRecvStreamBackend{stream: stream}
+	provider := &Provider{ID: "test"}
+	proxy := newStreamTestProxy(backend, provider)
+	body := "{\"model\":\"test/model\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+	writer := &failingFlushStreamResponseWriter{header: make(http.Header), err: flushErr}
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+
+	proxy.forwardChatStreamBackend(writer, request, provider, "upstream-model", []byte(body), "Enterprise", "test/model", 0, "session-1")
+
+	if writer.status != http.StatusOK || writer.writes != 1 || writer.flushes != 1 {
+		t.Fatalf("downstream writes=%d flushes=%d status=%d, want one write and one failed flush after status 200", writer.writes, writer.flushes, writer.status)
+	}
+	if !stream.closed {
+		t.Fatal("backend event stream was not closed after downstream flush failure")
+	}
+	stats := proxy.tracker.snapshot()
+	if len(stats) != 1 || stats[0].Failures != 1 || stats[0].Successes != 0 {
+		t.Fatalf("tracker stats = %+v, want one failed request", stats)
+	}
+}
