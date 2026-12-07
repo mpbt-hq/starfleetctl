@@ -531,3 +531,22 @@ func TestForwardChatStreamBackendAllowsOnePreContentInterruptionRetryWithZeroBud
 		t.Fatalf("calls=%d status=%d body=%s", backend.calls, recorder.Code, recorder.Body.String())
 	}
 }
+
+func TestHoldBackendSaturationStopsOnDownstreamFlushFailure(t *testing.T) {
+	flushErr := errors.New("saturation keepalive flush failed")
+	writer := &failingFlushStreamResponseWriter{header: make(http.Header), err: flushErr}
+	provider := &Provider{ID: "test", HoldTimeoutMS: 6000}
+	stream := &scriptedEventStream{}
+	headersWritten := false
+	request := httptest.NewRequest(http.MethodPost, "/", nil)
+
+	if holdBackendSaturation(writer, request, stream, provider, &headersWritten, writer,
+		ProviderError{Kind: ProviderErrorRateLimited, Message: "rate limited"}) {
+		t.Fatal("saturation hold continued after downstream flush failure")
+	}
+	if !headersWritten || writer.status != http.StatusOK || writer.writes != 1 ||
+		writer.flushes != 1 || writer.legacyFlushes != 0 {
+		t.Fatalf("headers=%v status=%d writes=%d flushes=%d legacy_flushes=%d",
+			headersWritten, writer.status, writer.writes, writer.flushes, writer.legacyFlushes)
+	}
+}
