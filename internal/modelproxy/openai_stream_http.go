@@ -4,18 +4,23 @@
 package modelproxy
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
 )
 
-func flushBackendResponse(w http.ResponseWriter, flusher http.Flusher) {
+func flushBackendResponse(w http.ResponseWriter, flusher http.Flusher) error {
 	if flusher != nil {
 		flusher.Flush()
-		return
+		return nil
 	}
-	_ = http.NewResponseController(w).Flush()
+	err := http.NewResponseController(w).Flush()
+	if errors.Is(err, http.ErrNotSupported) {
+		return nil
+	}
+	return err
 }
 
 func writeBackendSSEComment(w http.ResponseWriter, flusher http.Flusher, headersWritten *bool) error {
@@ -30,8 +35,7 @@ func writeBackendSSEComment(w http.ResponseWriter, flusher http.Flusher, headers
 	if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
 		return err
 	}
-	flushBackendResponse(w, flusher)
-	return nil
+	return flushBackendResponse(w, flusher)
 }
 
 func writeBackendSSEFrame(w http.ResponseWriter, flusher http.Flusher, headersWritten *bool, frame StreamFrameMetadata, payload []byte) error {
