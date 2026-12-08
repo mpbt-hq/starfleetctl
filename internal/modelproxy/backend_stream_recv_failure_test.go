@@ -6,10 +6,13 @@ package modelproxy
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/metux/starfleetctl/internal/config"
 )
@@ -35,8 +38,29 @@ func (s *failingRecvEventStream) Close() error {
 	return nil
 }
 
+type blockingRecvEventStream struct {
+	started   chan struct{}
+	closed    chan struct{}
+	recvDone  chan struct{}
+	closeOnce sync.Once
+}
+
+func (s *blockingRecvEventStream) Recv() (StreamEvent, error) {
+	close(s.started)
+	<-s.closed
+	close(s.recvDone)
+	return nil, io.EOF
+}
+
+func (s *blockingRecvEventStream) Close() error {
+	s.closeOnce.Do(func() {
+		close(s.closed)
+	})
+	return nil
+}
+
 type failingRecvStreamBackend struct {
-	stream *failingRecvEventStream
+	stream EventStream
 	calls  int
 }
 
@@ -322,5 +346,55 @@ func TestForwardChatStreamBackendClosesStreamOnTerminalWriteFailure(t *testing.T
 				t.Fatalf("tracker stats = %+v, want one failed request", stats)
 			}
 		})
+	}
+}
+
+func TestForwardChatStreamBackendClosesBlockedRecvOnCancellation(t *testing.T) {
+	stream := &blockingRecvEventStream{
+		started: make(chan struct{}),
+		closed:  make(chan struct{}),
+		recvDone: make(chan struct{}),
+	}
+	backend := &failingRecvStreamBackend{stream: stream}
+	provider := &Provider{ID: "test"}
+	proxy := newStreamTestProxy(backend, provider)
+	body := `{"model":"test/model","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	writer := httptest.NewRecorder()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)).WithContext(ctx)
+	done := make(chan struct{})
+	go func() {
+		proxy.forwardChatStreamBackend(writer, request, provider, "upstream-model", []byte(body), "Enterprise", "test/model", 0, "session-1")
+		close(done)
+	}()
+
+	select {
+	case <-stream.started:
+	case <-time.After(time.Second):
+		t.Fatal("backend Recv did not start")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("stream request did not return after cancellation")
+	}
+	select {
+	case <-stream.recvDone:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not unblock the in-flight backend Recv")
+	}
+	select {
+	case <-stream.closed:
+	default:
+		t.Fatal("backend stream was not closed after request cancellation")
+	}
+	if writer.Body.Len() != 0 {
+		t.Fatalf("canceled request wrote downstream data: %q", writer.Body.String())
+	}
+	stats := proxy.tracker.snapshot()
+	if len(stats) != 1 || stats[0].Failures != 1 || stats[0].Successes != 0 {
+		t.Fatalf("tracker stats = %+v, want one failed request", stats)
 	}
 }
