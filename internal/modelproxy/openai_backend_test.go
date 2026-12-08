@@ -274,6 +274,52 @@ func TestOpenAIBackendStreamEventsAndCompletion(t *testing.T) {
 	}
 }
 
+func TestOpenAIBackendStreamCloseUnblocksRecv(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	backend, err := NewOpenAIBackend(OpenAIBackendConfig{BaseURL: server.URL + "/v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := backend.Stream(context.Background(), Invocation{Model: "model-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+
+	recvDone := make(chan struct{})
+	go func() {
+		_, _ = stream.Recv()
+		close(recvDone)
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("server did not start the SSE response")
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("Close returned error: %v", err)
+	}
+	select {
+	case <-recvDone:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not unblock the in-flight Recv")
+	}
+}
+
 func TestOpenAIBackendStreamFailureIsTerminalEvent(t *testing.T) {
 	backend := newTestOpenAIBackend(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, "data: {\"error\":{\"message\":\"provider failed\",\"type\":\"server_error\"}}\n\n")
