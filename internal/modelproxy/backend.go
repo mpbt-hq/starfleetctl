@@ -261,6 +261,9 @@ func (e ProviderError) Unwrap() error {
 // failures are StreamFailed events, not Recv errors. Exactly one terminal
 // StreamCompleted or StreamFailed event is followed by io.EOF. Non-EOF Recv
 // errors are reserved for local stream-consumption failures and cancellation.
+// Close must be safe to call concurrently with Recv and must unblock any
+// in-flight Recv promptly. Callers use Close to stop a blocked receive when
+// abandoning a stream or when the request context is canceled.
 // CommitAwareEventStream lets a caller tell retry middleware that it is
 // committing downstream output. Call Commit before writing/flushing the bytes
 // that commit the response (for example, an SSE keepalive). After Commit, a
