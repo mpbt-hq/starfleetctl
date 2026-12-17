@@ -105,6 +105,28 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 	}
 	startRecv()
 
+	tryFailover := func(providerErr ProviderError) (bool, ProviderError) {
+		if response.sawContent || response.headersWritten {
+			return false, providerErr
+		}
+		ok, failoverErr := p.tryBackendStreamFailover(w, &prov, &model, &inv, requestedModel, sessionID, ship, &effectiveLimit, &retries, &stream, startTime, providerErr, openStream)
+		if ok {
+			response.preContent = nil
+			response.usage = nil
+			response.started = StreamStarted{Model: model}
+			response.choiceStarted = make(map[int]bool)
+			startRecv()
+			return true, providerErr
+		}
+		if failoverErr != nil {
+			providerErr = streamProviderError(failoverErr)
+			if isProviderSaturationError(providerErr) {
+				p.recordSaturationDelay(prov, providerErr.RetryAfter)
+			}
+		}
+		return false, providerErr
+	}
+
 	keepaliveTicker := time.NewTicker(3 * time.Second)
 	defer keepaliveTicker.Stop()
 	keepaliveC := keepaliveTicker.C
@@ -116,19 +138,29 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 			keepaliveC = nil
 		}
 	}
+	failStream := func(err error) {
+		stopKeepalive()
+		finish(true, err)
+		closeBackendEventStream(stream)
+	}
+	beginContent := func() error {
+		stopKeepalive()
+		p.clearSaturation(prov.ID)
+		if response.sawContent {
+			return nil
+		}
+		response.sawContent = true
+		return response.flushPreContent(model)
+	}
 	for {
 		select {
 		case <-r.Context().Done():
-			stopKeepalive()
-			finish(true, r.Context().Err())
-			closeBackendEventStream(stream)
+			failStream(r.Context().Err())
 			return
 		case <-keepaliveC:
 			if !response.sawContent {
 				if err := response.writeKeepalive(); err != nil {
-					stopKeepalive()
-					finish(true, err)
-					closeBackendEventStream(stream)
+					failStream(err)
 					return
 				}
 			} else {
@@ -138,29 +170,17 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 			event, recvErr := result.event, result.err
 			if recvErr != nil {
 				if r.Context().Err() != nil {
-					stopKeepalive()
-					finish(true, r.Context().Err())
-					closeBackendEventStream(stream)
+					failStream(r.Context().Err())
 					return
 				}
 				providerErr := streamProviderError(recvErr)
 				if isProviderSaturationError(providerErr) {
 					p.recordSaturationDelay(prov, providerErr.RetryAfter)
 				}
-				if !response.sawContent && !response.headersWritten {
-					if ok, failoverErr := p.tryBackendStreamFailover(w, &prov, &model, &inv, requestedModel, sessionID, ship, &effectiveLimit, &retries, &stream, startTime, providerErr, openStream); ok {
-						response.preContent = nil
-						response.usage = nil
-						response.started = StreamStarted{Model: model}
-						response.choiceStarted = make(map[int]bool)
-						startRecv()
-						continue
-					} else if failoverErr != nil {
-						providerErr = streamProviderError(failoverErr)
-						if isProviderSaturationError(providerErr) {
-							p.recordSaturationDelay(prov, providerErr.RetryAfter)
-						}
-					}
+				if ok, updatedErr := tryFailover(providerErr); ok {
+					continue
+				} else {
+					providerErr = updatedErr
 				}
 				stopKeepalive()
 				finishBackendStreamFailure(response.writer, r, stream, prov, model, response, providerErr, StreamFrameMetadata{}, recvErr, finish)
@@ -177,9 +197,7 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 			case StreamNotice:
 				if response.sawContent {
 					if err := writeBackendStreamNotice(response.writeJSON, typed); err != nil {
-						stopKeepalive()
-						finish(true, err)
-						closeBackendEventStream(stream)
+						failStream(err)
 						return
 					}
 				} else {
@@ -190,9 +208,7 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 				response.usage = backendUsage(typed.Usage)
 				if response.sawContent {
 					if err := writeBackendStreamUsage(response.writeJSON, response.started, model, typed); err != nil {
-						stopKeepalive()
-						finish(true, err)
-						closeBackendEventStream(stream)
+						failStream(err)
 						return
 					}
 					response.usageSent = true
@@ -201,40 +217,26 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 				}
 				startRecv()
 			case StreamContentDelta:
-				stopKeepalive()
-				p.clearSaturation(prov.ID)
-				if !response.sawContent {
-					response.sawContent = true
-					if err := response.flushPreContent(model); err != nil {
-						finish(true, err)
-						closeBackendEventStream(stream)
-						return
-					}
+				if err := beginContent(); err != nil {
+					failStream(err)
+					return
 				}
 				includeRole := !response.choiceStarted[typed.Index]
 				response.choiceStarted[typed.Index] = true
 				if err := writeBackendStreamContent(response.writeJSON, response.started, model, typed, includeRole); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
+					failStream(err)
 					return
 				}
 				startRecv()
 			case StreamToolCallDelta:
-				stopKeepalive()
-				p.clearSaturation(prov.ID)
-				if !response.sawContent {
-					response.sawContent = true
-					if err := response.flushPreContent(model); err != nil {
-						finish(true, err)
-						closeBackendEventStream(stream)
-						return
-					}
+				if err := beginContent(); err != nil {
+					failStream(err)
+					return
 				}
 				includeRole := !response.choiceStarted[typed.ChoiceIndex]
 				response.choiceStarted[typed.ChoiceIndex] = true
 				if err := writeBackendStreamToolCall(response.writeJSON, response.started, model, typed, includeRole); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
+					failStream(err)
 					return
 				}
 				startRecv()
@@ -242,20 +244,10 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 				if isProviderSaturationError(typed.Error) {
 					p.recordSaturationDelay(prov, typed.Error.RetryAfter)
 				}
-				if !response.sawContent && !response.headersWritten {
-					if ok, failoverErr := p.tryBackendStreamFailover(w, &prov, &model, &inv, requestedModel, sessionID, ship, &effectiveLimit, &retries, &stream, startTime, typed.Error, openStream); ok {
-						response.preContent = nil
-						response.usage = nil
-						response.started = StreamStarted{Model: model}
-						response.choiceStarted = make(map[int]bool)
-						startRecv()
-						continue
-					} else if failoverErr != nil {
-						typed.Error = streamProviderError(failoverErr)
-						if isProviderSaturationError(typed.Error) {
-							p.recordSaturationDelay(prov, typed.Error.RetryAfter)
-						}
-					}
+				if ok, updatedErr := tryFailover(typed.Error); ok {
+					continue
+				} else {
+					typed.Error = updatedErr
 				}
 				stopKeepalive()
 				finishBackendStreamFailure(response.writer, r, stream, prov, model, response, typed.Error, typed.Frame, typed.Error, finish)
@@ -267,8 +259,7 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 					response.usage = backendUsage(typed.Usage)
 				}
 				if err := response.flushPreContent(model); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
+					failStream(err)
 					return
 				}
 				if response.usageSent {
@@ -277,13 +268,11 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 				completionFrame := typed.Frame
 				typed.Frame = StreamFrameMetadata{}
 				if err := writeBackendStreamCompleted(response.writeJSON, response.started, model, typed, response.choiceStarted); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
+					failStream(err)
 					return
 				}
 				if err := response.writeFrame(completionFrame, []byte("[DONE]")); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
+					failStream(err)
 					return
 				}
 				finish(false, nil)
