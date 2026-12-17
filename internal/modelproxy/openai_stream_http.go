@@ -4,18 +4,22 @@
 package modelproxy
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
 )
 
-func flushBackendResponse(w http.ResponseWriter, flusher http.Flusher) {
-	if flusher != nil {
-		flusher.Flush()
-		return
+func flushBackendResponse(w http.ResponseWriter, flusher http.Flusher) error {
+	err := http.NewResponseController(w).Flush()
+	if errors.Is(err, http.ErrNotSupported) {
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return nil
 	}
-	_ = http.NewResponseController(w).Flush()
+	return err
 }
 
 func writeBackendSSEComment(w http.ResponseWriter, flusher http.Flusher, headersWritten *bool) error {
@@ -30,8 +34,7 @@ func writeBackendSSEComment(w http.ResponseWriter, flusher http.Flusher, headers
 	if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
 		return err
 	}
-	flushBackendResponse(w, flusher)
-	return nil
+	return flushBackendResponse(w, flusher)
 }
 
 func writeBackendSSEFrame(w http.ResponseWriter, flusher http.Flusher, headersWritten *bool, frame StreamFrameMetadata, payload []byte) error {
@@ -68,8 +71,7 @@ func writeBackendSSEFrame(w http.ResponseWriter, flusher http.Flusher, headersWr
 	if _, err := io.WriteString(w, "data: "+string(payload)+"\n\n"); err != nil {
 		return err
 	}
-	flushBackendResponse(w, flusher)
-	return nil
+	return flushBackendResponse(w, flusher)
 }
 
 func backendStreamRoot(start StreamStarted, model string) map[string]any {
