@@ -163,34 +163,7 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 					}
 				}
 				stopKeepalive()
-				if !response.sawContent {
-					if !holdBackendSaturation(w, r, stream, prov, &response.headersWritten, response.flusher, providerErr) {
-						failure := r.Context().Err()
-						if failure == nil {
-							failure = errors.New("SSE saturation hold interrupted")
-						}
-						finish(true, failure)
-						closeBackendEventStream(stream)
-						return
-					}
-					if err := response.flushPreContent(model); err != nil {
-						finish(true, err)
-						closeBackendEventStream(stream)
-						return
-					}
-				}
-				if err := writeBackendStreamFailure(response.writeJSON, providerErr, StreamFrameMetadata{}); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
-					return
-				}
-				if err := response.writeFrame(StreamFrameMetadata{}, []byte("[DONE]")); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
-					return
-				}
-				finish(true, recvErr)
-				closeBackendEventStream(stream)
+				finishBackendStreamFailure(response.writer, r, stream, prov, model, response, providerErr, StreamFrameMetadata{}, recvErr, finish)
 				return
 			}
 
@@ -285,34 +258,7 @@ func (p *Proxy) forwardChatStreamBackend(w http.ResponseWriter, r *http.Request,
 					}
 				}
 				stopKeepalive()
-				if !response.sawContent {
-					if !holdBackendSaturation(w, r, stream, prov, &response.headersWritten, response.flusher, typed.Error) {
-						failure := r.Context().Err()
-						if failure == nil {
-							failure = errors.New("SSE saturation hold interrupted")
-						}
-						finish(true, failure)
-						closeBackendEventStream(stream)
-						return
-					}
-					if err := response.flushPreContent(model); err != nil {
-						finish(true, err)
-						closeBackendEventStream(stream)
-						return
-					}
-				}
-				if err := writeBackendStreamFailure(response.writeJSON, typed.Error, typed.Frame); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
-					return
-				}
-				if err := response.writeFrame(StreamFrameMetadata{}, []byte("[DONE]")); err != nil {
-					finish(true, err)
-					closeBackendEventStream(stream)
-					return
-				}
-				finish(true, typed.Error)
-				closeBackendEventStream(stream)
+				finishBackendStreamFailure(response.writer, r, stream, prov, model, response, typed.Error, typed.Frame, typed.Error, finish)
 				return
 			case StreamCompleted:
 				stopKeepalive()
