@@ -21,3 +21,5 @@ export function completeEventBatch(
   eventIDs: unknown,
   transition: (id: string, state: 'submitted' | 'turn_started' | 'completed') => boolean,
 ): boolean;
+
+export function withTimeout<T>(operation: Promise<T> | T, timeoutMs: number, label?: string): Promise<T>;

@@ -9,11 +9,18 @@ import { test, describe } from 'node:test'
 import assert from 'node:assert'
 import { legacyInboxToEvents, prepareLegacyInboxPrompt, preparePrompt, preparePromptEvents } from './prompt-preparation.mjs'
 import { createEventCoordinator, isSupportedEvent, normalizeEventResponse } from './inbox-coordinator.mjs'
-import { classifyAssistantUpdate, classifyRecoveredTurn, completeEventBatch, createTurnCorrelationQueue, deterministicMessageID, resolveLifecycleSessionID } from './event-lifecycle.mjs'
+import { classifyAssistantUpdate, classifyRecoveredTurn, completeEventBatch, createTurnCorrelationQueue, deterministicMessageID, resolveLifecycleSessionID, withTimeout } from './event-lifecycle.mjs'
 
 // ============================================================================
 // PURE LOGIC TESTS - No mocks needed, just test the logic directly
 // ============================================================================
+
+describe('bounded OpenCode requests', () => {
+  test('times out a stalled request and clears the deadline after success', async () => {
+    await assert.rejects(withTimeout(new Promise(() => {}), 5, 'promptAsync'), /promptAsync timed out after 5ms/)
+    assert.equal(await withTimeout(Promise.resolve('ok'), 50, 'session.status'), 'ok')
+  })
+})
 
 describe('shared prompt preparation', () => {
   test('accepts one complete prompt string without rewriting it', () => {
